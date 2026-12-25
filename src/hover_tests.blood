@@ -1,0 +1,81 @@
+namespace smoothblood
+
+test "all icons use fixed disjoint slots while magnifying" {
+    for w in [320i32,640,960,1440] {
+        let l = layout(w,448,8)
+        for i in 0..l.icons {
+            let slot = app_slot(l,i)
+            let normal = icon_rect(slot,0.0)
+            let enlarged = icon_rect(slot,1.0)
+            assert enlarged.w >= normal.w
+            for j in 0..101 {
+                let p = icon_rect(slot,j.to_f64()/100.0)
+                assert p.x >= slot.x && p.y >= slot.y
+                assert p.x+p.w <= slot.x+slot.w && p.y+p.h <= slot.y+slot.h
+                assert hit(l,slot.x+slot.w/2,slot.y+slot.h/2) == .App(i.to_u64())
+            }
+        }
+    }
+}
+
+test "independent springs keep old icon momentum on retarget" {
+    let h = hover_init()
+    hover_update(mut h,1,false)
+    hover_tick(mut h,80,false)
+    let x = h.springs[0].value
+    let v = h.springs[0].velocity
+    hover_update(mut h,2,false)
+    assert h.springs[0].value == x && h.springs[0].velocity == v
+    assert h.springs[0].target == 0.0 && h.springs[1].target == 1.0
+    hover_tick(mut h,2000,false)
+    assert !hover_moving(h)
+    assert h.springs[0].value == 0.0 && h.springs[1].value == 1.0
+    hover_update(mut h,0,true)
+    assert !hover_moving(h)
+    assert h.springs[1].value == 0.0
+}
+
+test "thumbnail preserves aspect and remains within panel" {
+    for w in [320i32,960,1920] {
+        let l = layout(w,448,8)
+        for i in 1..=l.icons.to_u64() {
+            let p = preview_panel(l,i)
+            assert p.x >= 0 && p.x+p.w <= w
+            let b = preview_bridge(l,i)
+            assert b.h >= 0
+            assert preview_keep(l,i,p.x+5,p.y+5)
+            assert preview_hit(l,i,p.x+5,p.y+5) == .App(i-1)
+            for sw in [320i32,1920,2560,100] {
+                for sh in [320i32,1080,2560,100] {
+                    let t = thumbnail_rect(p,sw,sh)
+                    assert t.x >= p.x && t.y >= p.y+48
+                    assert t.x+t.w <= p.x+p.w && t.y+t.h <= p.y+p.h
+                    assert abs(t.w.to_f64()/t.h.to_f64()-sw.to_f64()/sh.to_f64()) <= 5.0
+                }
+            }
+        }
+    }
+}
+
+test "thumbnail invalid inputs fail closed" {
+    assert thumbnail_rect(rect(0,0,420,300),0,1080).w == 0
+    assert thumbnail_rect(rect(0,0,420,300),1920,0).h == 0
+    assert thumbnail_rect(rect(0,0,420,90),1920,1080).w == 0
+    assert thumbnail_rect(rect(0,0,420,300),2147483647,1).w == 0
+    let l = layout(960,448,8)
+    assert preview_panel(l,0).w == 0
+    assert preview_panel(l,9).w == 0
+}
+
+test "preview retention only while motion is closing" {
+    let h=hover_init()
+    hover_update(mut h,1,false)
+    let s=State {}
+    assert visible_preview(s,h)==1
+    hover_update(mut h,0,false)
+    assert visible_preview(s,h)==0
+    s.expansion.value=0.5
+    assert visible_preview(s,h)==1
+    s.open=true
+    assert visible_preview(s,h)==0
+}

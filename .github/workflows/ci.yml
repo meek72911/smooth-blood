@@ -1,0 +1,107 @@
+name: Smooth Blood native CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: smooth-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Official pinned Blood compiler
+        run: |
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/blood.tgz" https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+          printf '%s  %s\n' f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b "$RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$RUNNER_TEMP/blood/std-store" >> "$GITHUB_ENV"
+      - name: Native Blood and DPI regressions
+        run: |
+          blood check
+          blood test --engine native
+          cc -std=c11 -Wall -Wextra -Werror -O2 tests/dpi_math.c platform/dpi_math.c -o "$RUNNER_TEMP/dpi-math"
+          "$RUNNER_TEMP/dpi-math"
+          blood build --release smoothblood.main -o "$RUNNER_TEMP/headless"
+          "$RUNNER_TEMP/headless"
+          SB_TEST_DENY=1 "$RUNNER_TEMP/headless"
+          SB_TEST_THUMB_DENY=1 "$RUNNER_TEMP/headless"
+          SB_TEST_DENY=1 SB_TEST_THUMB_DENY=1 "$RUNNER_TEMP/headless"
+          SB_TEST_BEGIN_DENY=1 "$RUNNER_TEMP/headless"
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Official pinned Windows Blood archive and checksum
+        run: |
+          $ErrorActionPreference='Stop'
+          $rel=Invoke-RestMethod 'https://api.github.com/repos/anomalyco/blood/releases/tags/v0.0.22'
+          $asset=@($rel.assets | Where-Object { $_.name -eq 'blood-0.0.22-windows-x86_64.zip' })
+          if($asset.Count -ne 1 -or $asset[0].digest -ne 'sha256:52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff') { throw 'Expected one official Windows archive and digest' }
+          $zip=Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $dir=Join-Path $env:RUNNER_TEMP 'blood'
+          Invoke-WebRequest -Uri $asset[0].browser_download_url -OutFile $zip
+          if((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $asset[0].digest.Substring(7)) { throw 'Compiler digest mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $compiler=@(Get-ChildItem -Path $dir -Filter blood.exe -Recurse)
+          $store=@(Get-ChildItem -Path $dir -Directory -Filter std-store -Recurse)
+          if($compiler.Count -ne 1 -or $store.Count -ne 1) { throw 'Ambiguous compiler or standard store' }
+          Add-Content -Path $env:GITHUB_PATH -Value $compiler[0].DirectoryName
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_STD_STORE=$($store[0].FullName)"
+      - name: Windows SDK and compiler environment
+        run: |
+          $ErrorActionPreference='Stop'
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if(!$vs) { throw 'MSVC x64 SDK unavailable' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($key in @('INCLUDE','LIB','LIBPATH','VCToolsInstallDir','WindowsSdkDir','WindowsSDKVersion')) {
+            $v=[Environment]::GetEnvironmentVariable($key)
+            if($v) { Add-Content -Path $env:GITHUB_ENV -Value "$key=$v" }
+          }
+          foreach($p in ($env:PATH -split ';')) { if($p -and (Test-Path -LiteralPath $p)) { Add-Content -Path $env:GITHUB_PATH -Value $p } }
+          Get-Command clang.exe
+          Get-Command lld-link.exe
+          blood --version
+      - name: Native Windows source tests and PE build
+        id: build
+        run: |
+          ./Build-Windows.ps1
+          blood test --engine native
+          if($LASTEXITCODE -ne 0) { throw 'Native Blood tests failed' }
+          clang.exe -O2 -Wall -Wextra -Werror tests/dpi_math.c platform/dpi_math.c -o "$env:RUNNER_TEMP/dpi-math.exe"
+          if($LASTEXITCODE -ne 0) { throw 'DPI regression build failed' }
+          & "$env:RUNNER_TEMP/dpi-math.exe"
+          if($LASTEXITCODE -ne 0) { throw 'DPI regression failed' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Isolated native Windows GUI acceptance
+        run: python tests/windows_smoke.py --exe SmoothBlood-preview.exe --out "$env:RUNNER_TEMP/smooth-proof"
+      - name: Build checksums
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $digest=(Get-FileHash -Algorithm SHA256 -LiteralPath SmoothBlood-preview.exe).Hash.ToLowerInvariant()
+          "$digest  SmoothBlood-preview.exe" | Set-Content -LiteralPath SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-x64-preview-unsigned
+          path: |
+            SmoothBlood-preview.exe
+            SHA256SUMS.txt
+            ${{ runner.temp }}/smooth-proof/report.json
+            ${{ runner.temp }}/smooth-proof/*.png
+          if-no-files-found: warn

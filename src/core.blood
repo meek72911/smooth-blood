@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Motion formula adapted from Smooth's MIT/Apache-2.0 motion crate (7815378).
+namespace smoothblood
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn contains(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && r.h > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+@derive(Copy, Eq)
+pub enum Target {
+    Nothing
+    Toggle
+    Motion
+    App(u64)
+    Close
+    Window(u64)
+}
+
+pub struct Layout {
+    pub status: Rect
+    pub apps: Rect
+    pub icons: i32
+    pub pill: Rect
+    pub motion: Rect
+    pub close: Rect
+    pub panel: Rect
+    pub rows: i32
+}
+
+pub fn layout(width: i32, height: i32, count: u64) -> Layout {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let pad = std.num.clamp(w / 60, 6, 16)
+    let bar = std.num.clamp(h - 2 * pad, 1, 60)
+    let y = std.num.max(h - bar - pad, 0)
+    let avail = std.num.max(w - pad * 6, 5)
+    let status = avail * 18 / 100
+    let apps = avail * 42 / 100
+    let pill = avail * 21 / 100
+    let motion = avail * 12 / 100
+    let close = avail - status - apps - pill - motion
+    let icons = std.num.min(std.num.min(count,8).to_i32(),apps / 42)
+    let top_h = std.num.max(y - 2 * pad, 0)
+    let capacity = if top_h < 108 { 0 } else { 2 * (1 + (top_h - 108) / 68) }
+    let rows = std.num.min(std.num.min(count, 8).to_i32(), capacity)
+    Layout {
+        status: rect(pad, y, status, bar),
+        apps: rect(pad * 2 + status, y, apps, bar),
+        icons,
+        pill: rect(pad * 3 + status + apps, y, pill, bar),
+        motion: rect(pad * 4 + status + apps + pill, y, motion, bar),
+        close: rect(pad * 5 + status + apps + pill + motion, y, close, bar),
+        panel: rect(pad, pad, w - 2 * pad, top_h),
+        rows
+    }
+}
+
+pub fn row_rect(l: Layout, i: i32) -> Rect {
+    if i < 0 || i >= l.rows { return rect(0, 0, 0, 0) }
+    let col = i % 2
+    let row = i / 2
+    let w = (l.panel.w - 30) / 2
+    rect(l.panel.x + 10 + col * (w + 10), l.panel.y + 52 + row * 68, w, 56)
+}
+
+pub fn hit(l: Layout, x: i32, y: i32) -> Target {
+    for i in 0..l.icons {
+        if contains(app_slot(l,i),x,y) { return .App(i.to_u64()) }
+    }
+    if contains(l.pill, x, y) { return .Toggle }
+    if contains(l.motion, x, y) { return .Motion }
+    if contains(l.close, x, y) { return .Close }
+    for i in 0..l.rows {
+        if contains(row_rect(l, i), x, y) { return .Window(i.to_u64()) }
+    }
+    .Nothing
+}
+
+@derive(Copy)
+pub struct Spring {
+    pub value: f64 = 0.0
+    pub velocity: f64 = 0.0
+    pub target: f64 = 0.0
+}
+
+pub fn abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+pub fn spring_step(s: Spring, dt_ms: u64, reduced: bool) -> Spring {
+    if reduced || dt_ms >= 2000 { return Spring { value: s.target, velocity: 0.0, target: s.target } }
+    // Critically damped solution; preserves velocity on interrupted moves.
+    let t = dt_ms.to_f64() / 1000.0
+    let omega = 22.0f64
+    let d = s.value - s.target
+    let c = s.velocity + omega * d
+    let e = std.f64.exp(-omega * t)
+    let x = s.target + (d + c * t) * e
+    let v = (c - omega * (d + c * t)) * e
+    if abs(x - s.target) < 0.0005 && abs(v) < 0.005 {
+        return Spring { value: s.target, velocity: 0.0, target: s.target }
+    }
+    Spring { value: x, velocity: v, target: s.target }
+}
+
+@derive(Copy)
+pub struct State {
+    pub switch_failed: bool = false
+    pub open: bool = false
+    pub calm: bool = false
+    pub system_reduced: bool = false
+    pub expansion: Spring = Spring {}
+    pub glow: Spring = Spring {}
+    pub over: Target = .Nothing
+    pub desired: u64 = 0
+    pub quit: bool = false
+}
+
+pub fn reduced(s: State) -> bool { s.calm || s.system_reduced }
+
+pub fn moving(s: State) -> bool {
+    s.expansion.value != s.expansion.target || s.glow.value != s.glow.target
+}
+
+pub fn tick(s: State, dt: u64) -> State {
+    let out = s
+    out.expansion = spring_step(s.expansion, dt, reduced(s))
+    out.glow = spring_step(s.glow, dt, reduced(s))
+    out
+}
+
+pub fn hover(s: State, t: Target) -> State {
+    let out = s
+    out.over = t
+    out.glow.target = if t == .Toggle { 1.0 } else { 0.0 }
+    if reduced(out) { out.glow = spring_step(out.glow, 0, true) }
+    out
+}
+
+pub fn activate(s: State, t: Target) -> State {
+    let out = s
+    if t != .Nothing { out.switch_failed = false }
+    match t {
+        .Toggle => {
+            out.open = !s.open
+            out.expansion.target = if out.open { 1.0 } else { 0.0 }
+        }
+        .Motion => out.calm = !s.calm
+        .Close => out.quit = true
+        .App(i) => {
+            if i < 8 { out.desired = i + 1 }
+        }
+        .Window(i) => {
+            if s.open && i < 8 { out.desired = i + 1 }
+        }
+        .Nothing => {}
+    }
+    if reduced(out) {
+        out.expansion = spring_step(out.expansion, 0, true)
+        out.glow = spring_step(out.glow, 0, true)
+    }
+    out
+}
+
+pub fn shade(base: u32, accent: u32, t: f64) -> u32 {
+    let a = std.num.clamp(t, 0.0, 1.0)
+    let red = ((base & 255).to_f64() * (1.0 - a) + (accent & 255).to_f64() * a).to_u32()
+    let green = (((base >> 8) & 255).to_f64() * (1.0 - a) + ((accent >> 8) & 255).to_f64() * a).to_u32()
+    let blue = (((base >> 16) & 255).to_f64() * (1.0 - a) + ((accent >> 16) & 255).to_f64() * a).to_u32()
+    red | (green << 8) | (blue << 16)
+}

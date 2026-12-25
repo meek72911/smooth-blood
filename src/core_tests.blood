@@ -1,0 +1,92 @@
+namespace smoothblood
+
+test "monitor layout bounded and hit targets disjoint" {
+    for w in [320i32, 480, 720, 960, 1440] {
+        let l = layout(w, 480, 8)
+        assert l.status.x >= 0
+        assert l.status.x + l.status.w <= l.pill.x
+        assert l.pill.x + l.pill.w <= l.motion.x
+        assert l.motion.x + l.motion.w <= l.close.x
+        assert l.close.x + l.close.w <= w
+        assert hit(l,l.pill.x,l.pill.y) == .Toggle
+        assert hit(l,l.motion.x,l.motion.y) == .Motion
+        assert hit(l,l.close.x,l.close.y) == .Close
+        assert hit(l,-1,-1) == .Nothing
+        for i in 0..l.rows {
+            let r = row_rect(l,i)
+            assert r.x >= 0 && r.x + r.w <= w
+            assert r.y + r.h <= l.pill.y
+            assert hit(l,r.x,r.y) == .Window(i.to_u64())
+        }
+    }
+}
+
+test "spring retains exact initial state and has expected trajectory" {
+    let s = Spring { target: 1.0 }
+    let a = spring_step(s,0,false)
+    assert abs(a.value - s.value) < 0.000001
+    let b = spring_step(s,100,false)
+    assert abs(b.value - 0.6454299) < 0.0001
+    assert b.velocity > 0.0
+    let c = spring_step(b,100,false)
+    let d = spring_step(s,200,false)
+    assert abs(c.value - d.value) < 0.000001
+    assert abs(c.velocity - d.velocity) < 0.000001
+}
+
+test "spring retarget retains momentum and converges" {
+    let s = spring_step(Spring { target: 1.0 },110,false)
+    let q = Spring { value: s.value, velocity: s.velocity, target: 0.0 }
+    let a = spring_step(q,0,false)
+    assert a.value == s.value && a.velocity == s.velocity
+    let b = spring_step(q,1,false)
+    assert b.value > s.value
+    let f = spring_step(q,2000,false)
+    assert f.value == 0.0 && f.velocity == 0.0
+}
+
+test "reduced motion snaps and click close is explicit" {
+    let s = State { system_reduced: true }
+    let a = activate(s,.Toggle)
+    assert a.open && a.expansion.value == 1.0
+    assert !moving(a)
+    assert !a.quit
+    assert activate(a,.Close).quit
+}
+test "window selection disabled when collapsed" {
+    let s = State {}
+    assert activate(s,.Window(3)).desired == 0
+    let a = activate(s,.Toggle)
+    assert activate(a,.Window(3)).desired == 4
+    assert activate(a,.Window(8)).desired == 0
+}
+
+test "collapsed works at all supported widths" {
+    for w in [320i32, 400, 960, 1440] {
+        let l = layout(w, 92, 8)
+        assert l.rows == 0
+        assert l.panel.h < 52
+        assert hover_height(State {}) == 92
+    }
+}
+test "height grows bounded with window count" {
+    let s = activate(State { calm: true },.Toggle)
+    assert hover_height(s) == 448
+    assert hover_height(State {}) == 92
+}
+test "shade endpoints and midpoint" {
+    assert shade(0x000000,0xffffff,0.0) == 0x000000
+    assert shade(0x000000,0xffffff,1.0) == 0xffffff
+    assert shade(0x000000,0xffffff,0.5) == 0x7f7f7f
+}
+
+test "partially expanded panels never expose clipped hit areas" {
+    for h in 92i32..449 {
+        let l = layout(960,h,8)
+        for i in 0..l.rows {
+            let r = row_rect(l,i)
+            assert r.y + r.h <= l.panel.y + l.panel.h
+            assert hit(l,r.x,r.y) == .Window(i.to_u64())
+        }
+    }
+}

@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Narrow Windows host: only this application's window, drawing and explicit app switch.
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+// Declared here so Blood's native source staging needs no additional include path.
+unsigned sb_dpi_safe(unsigned dpi);
+int sb_px(int dip, unsigned dpi);
+int sb_dip_size(int px, unsigned dpi);
+int sb_dip_point(int px, unsigned dpi);
+
+static HWND win, windows[8];
+static HICON icons[8];
+static HTHUMBNAIL thumb;
+static uint64_t thumb_index;
+static SIZE thumb_size;
+static RECT thumb_destination;
+static int32_t shape_cache[40];
+static size_t shape_count;
+void sb_thumb_end(void);
+static void clear_icons(void) {
+    for(unsigned i=0;i<8;++i) if(icons[i]) { DestroyIcon(icons[i]); icons[i]=NULL; }
+}
+static DWORD pids[8], tids[8];
+static WCHAR titles[8][256];
+static int title_lens[8];
+static unsigned count;
+static HDC frame;
+static HBITMAP bitmap, previous;
+static int fw, fh, running, kind, mx, my, focus_lost;
+static UINT interval = 1000;
+static UINT dpi = 96;
+static int requested_height = 92, geometry_pending;
+static DPI_AWARENESS_CONTEXT previous_dpi_context;
+static DWORD qa_fixture_pid;
+static LARGE_INTEGER qa_start,qa_freq;
+// Explicit, isolated QA mode limits discovery to the synthetic fixture process.
+// Nothing is logged in normal use, and no window titles are ever logged.
+static int qa_setup(void) {
+    WCHAR digits[16]; DWORD n=GetEnvironmentVariableW(L"SB_QA_FIXTURE_PID",digits,16);
+    if(!n) return 1;
+    if(n>=16) return 0;
+    uint64_t v=0;
+    for(DWORD i=0;i<n;++i) { if(digits[i]<L'0'||digits[i]>L'9') return 0; v=v*10+(digits[i]-L'0'); if(v>UINT32_MAX) return 0; }
+    if(!v) return 0;
+    qa_fixture_pid=(DWORD)v;
+    return QueryPerformanceFrequency(&qa_freq)&&qa_freq.QuadPart>0;
+}
+static void qa_note(const char *tag,unsigned value) {
+    if(qa_fixture_pid) { printf("SB_QA %s %u\n",tag,value); fflush(stdout); }
+}
+void sb_resize(int height);
+static int px(int v) { return sb_px(v,dpi); }
+static int dip(int v) { return sb_dip_point(v,dpi); }
+static RECT physical_rect(int x,int y,int w,int h) {
+    RECT r={px(x),px(y),px(x+w),px(y+h)}; return r;
+}
+
+static void discard_frame(void) {
+    if (frame) { if(previous && previous!=HGDI_ERROR) SelectObject(frame, previous); DeleteDC(frame); frame = NULL; }
+    previous = NULL;
+    if (bitmap) { DeleteObject(bitmap); bitmap = NULL; }
+    fw = fh = 0;
+}
+static int copy_frame(HDC dc) {
+    return frame && fw && fh && BitBlt(dc,0,0,fw,fh,frame,0,0,SRCCOPY);
+}
+static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
+    switch(m) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h,&ps);
+            copy_frame(dc);
+            EndPaint(h,&ps);
+            return 0;
+        }
+        case WM_PRINT: case WM_PRINTCLIENT:
+            copy_frame((HDC)p); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_DPICHANGED: {
+            dpi=sb_dpi_safe(HIWORD(p)); shape_count=0;
+            const RECT *r=(const RECT *)l;
+            if(r) SetWindowPos(h,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+            geometry_pending=1; kind=5; return 0;
+        }
+        case WM_DISPLAYCHANGE: case WM_SETTINGCHANGE:
+            geometry_pending=1; shape_count=0; kind=5; return 0;
+        case WM_MOUSEMOVE: {
+            mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l));
+            TRACKMOUSEEVENT t = {sizeof(t),TME_LEAVE,h,0};
+            if(!qa_fixture_pid) TrackMouseEvent(&t); // isolated QA sends explicit leave; normal tracking unchanged
+            kind = 2; return 0;
+        }
+        case WM_MOUSELEAVE: mx = my = -1; kind = 2; return 0;
+        case WM_LBUTTONDOWN: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 6; return 0;
+        case WM_KILLFOCUS: focus_lost = 1; kind = 7; return 0;
+        case WM_LBUTTONUP: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 3; return 0;
+        case WM_KEYDOWN: mx = (int)p; kind = 4; return 0;
+        case WM_TIMER: kind = 1; return 0;
+        case WM_SIZE: shape_count=0; kind = 5; return 0;
+        case WM_CLOSE: DestroyWindow(h); return 0;
+        case WM_DESTROY: running = 0; PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h,m,p,l);
+}
+
+static RECT work_area(void) {
+    POINT pt = {0,0};
+    GetCursorPos(&pt);
+    HMONITOR mon = win ? MonitorFromWindow(win,MONITOR_DEFAULTTONEAREST)
+                       : MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {sizeof(info)};
+    if (GetMonitorInfoW(mon,&info)) return info.rcWork;
+    RECT r = {0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
+    return r;
+}
+static void geometry(int h, int *x, int *y, int *w, int *height) {
+    RECT r = work_area();
+    int available = r.right-r.left, tall = r.bottom-r.top;
+    *w = available > px(992) ? px(960) : (available > px(32) ? available-px(32) : available);
+    *height = px(h) < tall-px(24) ? px(h) : tall-px(24);
+    if (*height < 1) *height = 1;
+    *x = r.left+(available-*w)/2;
+    *y = r.bottom-*height-(tall>px(32)?px(12):0);
+    if (*y < r.top) *y = r.top;
+}
+int sb_open(void) {
+    if(!qa_setup()) return 0;
+    // Set thread awareness before any app window is created. Restore on close.
+    previous_dpi_context=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    dpi=sb_dpi_safe(GetDpiForSystem());
+    WNDCLASSW cls = {0};
+    cls.lpfnWndProc = procedure; cls.hInstance = GetModuleHandleW(NULL);
+    cls.hCursor = LoadCursorW(NULL,IDC_ARROW); cls.lpszClassName = L"SmoothBloodPreview";
+    if (!RegisterClassW(&cls)) { if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
+    int x,y,w,h; geometry(92,&x,&y,&w,&h);
+    if (w < px(320) || h < px(92)) { if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
+    win = CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,L"SmoothBloodPreview",
+        L"Smooth Blood - safe preview",WS_POPUP,x,y,w,h,NULL,NULL,cls.hInstance,NULL);
+    if (!win) { if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
+    dpi=sb_dpi_safe(GetDpiForWindow(win));
+    sb_resize(requested_height);
+    running = 1;
+    if(!SetTimer(win,1,interval,NULL)) { DestroyWindow(win); win=NULL; if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
+    ShowWindow(win,SW_SHOWNOACTIVATE);
+    qa_note("dpi",dpi);
+    return 1;
+}
+void sb_close(void) {
+    sb_thumb_end(); clear_icons();
+    if (win && IsWindow(win)) DestroyWindow(win);
+    discard_frame(); win = NULL; running = 0;
+    if(previous_dpi_context) { SetThreadDpiAwarenessContext(previous_dpi_context); previous_dpi_context=NULL; }
+}
+int sb_wait(int32_t *out, size_t n) {
+    if (!running || n < 5) return 0;
+    MSG msg;
+    while (running && !kind && !focus_lost) {
+        int ok = GetMessageW(&msg,NULL,0,0);
+        if (ok <= 0) return 0;
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
+    if (!running) return 0;
+    if(geometry_pending) { geometry_pending=0; sb_resize(requested_height); }
+    RECT r = {0}; GetClientRect(win,&r);
+    out[0]=focus_lost?7:kind; out[1]=mx; out[2]=my; out[3]=sb_dip_size(r.right,dpi); out[4]=sb_dip_size(r.bottom,dpi);
+    kind=0; focus_lost=0;
+    return 1;
+}
+uint64_t sb_now(void) { return GetTickCount64(); }
+int sb_reduced(void) {
+    BOOL enabled = FALSE;
+    return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) || !enabled;
+}
+void sb_rate(int active) {
+    UINT next = active ? 16 : 1000;
+    if (next != interval && SetTimer(win,1,next,NULL)) interval=next;
+}
+void sb_resize(int height) {
+    requested_height=height;
+    int x,y,w,h; geometry(height,&x,&y,&w,&h);
+    RECT r = {0};
+    if (GetWindowRect(win,&r) && (r.left!=x||r.top!=y||r.right!=x+w||r.bottom!=y+h))
+        SetWindowPos(win,NULL,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+}
+int sb_begin(int32_t *out,size_t n,uint32_t color) {
+    if (n < 2 || !running) return 0;
+    qa_start.QuadPart=0;
+    if(qa_fixture_pid) QueryPerformanceCounter(&qa_start);
+    RECT r = {0}; if (!GetClientRect(win,&r) || r.right<1 || r.bottom<1) return 0;
+    out[0]=sb_dip_size(r.right,dpi); out[1]=sb_dip_size(r.bottom,dpi);
+    if (fw!=r.right || fh!=r.bottom || !frame) {
+        discard_frame();
+        HDC dc=GetDC(win); if (!dc) return 0;
+        frame=CreateCompatibleDC(dc); bitmap=CreateCompatibleBitmap(dc,r.right,r.bottom);
+        ReleaseDC(win,dc);
+        if (!frame||!bitmap) { discard_frame(); return 0; }
+        previous=SelectObject(frame,bitmap);
+        if(!previous || previous==HGDI_ERROR) { discard_frame(); return 0; }
+        fw=r.right; fh=r.bottom;
+    }
+    HBRUSH fill=CreateSolidBrush(color);
+    if (!fill) return 0;
+    FillRect(frame,&r,fill); DeleteObject(fill);
+    return 1;
+}
+void sb_round(int x,int y,int w,int h,int radius,uint32_t fill,uint32_t line) {
+    if (!frame || w<1 || h<1) return;
+    RECT r=physical_rect(x,y,w,h); int rad=px(radius);
+    HBRUSH brush=CreateSolidBrush(fill); HPEN pen=CreatePen(PS_SOLID,1,line);
+    if(!brush||!pen) { if(brush) DeleteObject(brush); if(pen) DeleteObject(pen); return; }
+    HGDIOBJ b=SelectObject(frame,brush), p=SelectObject(frame,pen);
+    if(b && b!=HGDI_ERROR && p && p!=HGDI_ERROR) RoundRect(frame,r.left,r.top,r.right,r.bottom,rad,rad);
+    if(p && p!=HGDI_ERROR) SelectObject(frame,p);
+    if(b && b!=HGDI_ERROR) SelectObject(frame,b);
+    DeleteObject(pen); DeleteObject(brush);
+}
+void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) {
+    if (!frame||n==0||n>1024||w<1||h<1) return;
+    WCHAR buf[1024];
+    int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(LPCCH)utf8,(int)n,buf,1024);
+    if (!len) return;
+    HFONT font=CreateFontW(-sb_px(px,dpi),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                          CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    if(!font) return;
+    HGDIOBJ old=SelectObject(frame,font);
+    if(!old || old==HGDI_ERROR) { DeleteObject(font); return; }
+    SetTextColor(frame,color); SetBkMode(frame,TRANSPARENT);
+    RECT r=physical_rect(x,y,w,h);
+    DrawTextW(frame,buf,len,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    SelectObject(frame,old); DeleteObject(font);
+}
+void sb_present(void) {
+    HDC dc=GetDC(win);
+    if (dc) {
+        int drawn=copy_frame(dc); ReleaseDC(win,dc);
+        if(drawn&&qa_fixture_pid&&qa_start.QuadPart) {
+            LARGE_INTEGER end;
+            if(QueryPerformanceCounter(&end)&&end.QuadPart>=qa_start.QuadPart) {
+                double micros=(double)(end.QuadPart-qa_start.QuadPart)*1000000.0/(double)qa_freq.QuadPart;
+                if(micros<=UINT32_MAX) qa_note("draw_us",(unsigned)micros);
+            }
+        }
+    }
+}
+static int uncloaked(HWND h) {
+    DWORD cloak=0;
+    return SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak))) && cloak==0;
+}
+static BOOL CALLBACK collect(HWND h,LPARAM unused) {
+    (void)unused;
+    if (count>=8) return FALSE;
+    if (h==win || !IsWindowVisible(h) || !uncloaked(h) || GetWindow(h,GW_OWNER) ||
+        (GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW) || !GetWindowTextLengthW(h)) return TRUE;
+    DWORD pid=0, tid=GetWindowThreadProcessId(h,&pid);
+    if(qa_fixture_pid && pid!=qa_fixture_pid) return TRUE;
+    int len=GetWindowTextW(h,titles[count],256);
+    if(!tid||!pid||len<=0) return TRUE;
+    pids[count]=pid; tids[count]=tid; title_lens[count]=len;
+    HICON ico = (HICON)GetClassLongPtrW(h,GCLP_HICONSM);
+    if(!ico) ico=(HICON)GetClassLongPtrW(h,GCLP_HICON);
+    if(!ico) ico=LoadIconW(NULL,IDI_APPLICATION);
+    icons[count]=ico?CopyIcon(ico):NULL;
+    windows[count++]=h;
+    return TRUE;
+}
+uint64_t sb_refresh(void) {
+    sb_thumb_end(); clear_icons(); count=0; EnumWindows(collect,0); qa_note("windows",count); return count;
+}
+uint64_t sb_title(uint64_t index,uint8_t *out,size_t n) {
+    if(index>=count||n<1||n>1024) return 0;
+    int size=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,titles[index],title_lens[index],(LPSTR)out,(int)n,NULL,NULL);
+    return size>0?(uint64_t)size:0;
+}
+static int valid_snapshot(uint64_t index) {
+    if(index>=count||!IsWindow(windows[index])) return 0;
+    HWND h=windows[index];
+    DWORD pid=0,tid=GetWindowThreadProcessId(h,&pid);
+    if(tid!=tids[index]||pid!=pids[index]||!IsWindowVisible(h)||!uncloaked(h)||GetWindow(h,GW_OWNER) ||
+        (GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) return 0;
+    WCHAR title[256];
+    int len=GetWindowTextW(h,title,256);
+    if(len!=title_lens[index]||memcmp(title,titles[index],(size_t)len*sizeof(WCHAR))) return 0;
+    return 1;
+}
+int sb_switch(uint64_t index) {
+    if(!valid_snapshot(index)) return 0;
+    HWND h=windows[index];
+    if(IsIconic(h)) ShowWindowAsync(h,SW_RESTORE);
+    return SetForegroundWindow(h)!=0;
+}
+uint64_t sb_clock(uint8_t *out,size_t n) {
+    if(n<5) return 0;
+    SYSTEMTIME t; GetLocalTime(&t);
+    out[0]=(uint8_t)('0'+t.wHour/10); out[1]=(uint8_t)('0'+t.wHour%10);
+    out[2]=':'; out[3]=(uint8_t)('0'+t.wMinute/10); out[4]=(uint8_t)('0'+t.wMinute%10);
+    return 5;
+}
+int sb_battery(void) {
+    SYSTEM_POWER_STATUS power;
+    return GetSystemPowerStatus(&power)&&power.BatteryLifePercent<=100?power.BatteryLifePercent:-1;
+}
+
+
+int sb_icon(uint64_t index,int x,int y,int w,int h) {
+    if(index>=count||!icons[index]||!frame||w<=0||h<=0) return 0;
+    RECT r=physical_rect(x,y,w,h);
+    return DrawIconEx(frame,r.left,r.top,icons[index],r.right-r.left,r.bottom-r.top,0,NULL,DI_NORMAL)!=0;
+}
+void sb_thumb_end(void) {
+    if(thumb) { DwmUnregisterThumbnail(thumb); qa_note("thumbnail_end",1); }
+    thumb=NULL; thumb_index=0; thumb_size.cx=thumb_size.cy=0;
+    SetRectEmpty(&thumb_destination);
+}
+int sb_thumb_open(uint64_t index,int32_t *size,size_t n) {
+    if(n<2||!valid_snapshot(index)) { sb_thumb_end(); return 0; }
+    if(!thumb||thumb_index!=index+1) {
+        sb_thumb_end();
+        HTHUMBNAIL t=NULL;
+        if(FAILED(DwmRegisterThumbnail(win,windows[index],&t))) return 0;
+        thumb=t; thumb_index=index+1; qa_note("thumbnail_open",1);
+    }
+    if(FAILED(DwmQueryThumbnailSourceSize(thumb,&thumb_size))||thumb_size.cx<=0||thumb_size.cy<=0) {
+        sb_thumb_end(); return 0;
+    }
+    size[0]=thumb_size.cx; size[1]=thumb_size.cy;
+    return 1;
+}
+int sb_thumb_move(int x,int y,int w,int h) {
+    if(!thumb||!valid_snapshot(thumb_index-1)||x<0||y<0||w<=0||h<=0||
+        px(x+w)>fw||px(y+h)>fh) { sb_thumb_end(); return 0; }
+    RECT r=physical_rect(x,y,w,h);
+    if(EqualRect(&r,&thumb_destination)) return 1;
+    DWM_THUMBNAIL_PROPERTIES p={0};
+    p.dwFlags=DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY|DWM_TNP_SOURCECLIENTAREAONLY;
+    p.rcDestination=r; p.opacity=255; p.fVisible=TRUE; p.fSourceClientAreaOnly=FALSE;
+    if(FAILED(DwmUpdateThumbnailProperties(thumb,&p))) { sb_thumb_end(); return 0; }
+    thumb_destination=r; qa_note("thumbnail_move",1);
+    return 1;
+}
+int sb_shape(const int32_t *boxes,size_t n) {
+    if(!win||n<5||n>40||n%5) return 0;
+    if(n==shape_count&&!memcmp(shape_cache,boxes,n*sizeof(*boxes))) return 1;
+    HRGN all=CreateRectRgn(0,0,0,0);
+    if(!all) { SetWindowRgn(win,NULL,TRUE); shape_count=0; return 0; }
+    for(size_t i=0;i<n;i+=5) {
+        int x=boxes[i],y=boxes[i+1],w=boxes[i+2],h=boxes[i+3],r=boxes[i+4];
+        if(x<0||y<0||w<1||h<1||px(x+w)>fw||px(y+h)>fh||r<0||r>128) {
+            DeleteObject(all); SetWindowRgn(win,NULL,TRUE); shape_count=0; return 0;
+        }
+        RECT pr=physical_rect(x,y,w,h);
+        HRGN part=CreateRoundRectRgn(pr.left,pr.top,pr.right,pr.bottom,px(r),px(r));
+        if(!part||CombineRgn(all,all,part,RGN_OR)==ERROR) {
+            if(part) DeleteObject(part);
+            DeleteObject(all); SetWindowRgn(win,NULL,TRUE); shape_count=0; return 0;
+        }
+        DeleteObject(part);
+    }
+    if(!SetWindowRgn(win,all,TRUE)) {
+        DeleteObject(all); SetWindowRgn(win,NULL,TRUE); shape_count=0; return 0;
+    }
+    // Successful SetWindowRgn transfers ownership of all to the OS.
+    memcpy(shape_cache,boxes,n*sizeof(*boxes)); shape_count=n; return 1;
+}

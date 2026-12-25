@@ -1,0 +1,8 @@
+.blood/
+.blood-cache/
+*.exe
+*.obj
+*.pdb
+*.log
+out/
+__pycache__/

@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace smoothblood
+
+// Eight independent springs preserve motion continuity even when hover changes
+// to a neighbouring icon before the previous one settles. Hit rectangles never
+// use animated dimensions; pointer targets do not jitter as icons enlarge.
+pub struct HoverPreview {
+    pub index: u64 = 0
+    pub last_index: u64 = 0
+    pub springs: Vec<Spring> = []
+}
+
+pub fn hover_init() -> HoverPreview {
+    let springs: Vec<Spring> = []
+    for i in 0..8 { springs.push(Spring {}) }
+    HoverPreview { springs }
+}
+
+pub fn hover_update(mut h: HoverPreview, index: u64, snap: bool) {
+    h.index = if index <= 8 { index } else { 0 }
+    if h.index != 0 { h.last_index = h.index }
+    for i in 0..h.springs.len() {
+        h.springs[i].target = if h.index == i+1 { 1.0 } else { 0.0 }
+        if snap { h.springs[i] = spring_step(h.springs[i],0,true) }
+    }
+}
+
+pub fn hover_tick(mut h: HoverPreview, dt: u64, snap: bool) {
+    for i in 0..h.springs.len() {
+        h.springs[i] = spring_step(h.springs[i],dt,snap)
+    }
+}
+
+pub fn hover_moving(h: HoverPreview) -> bool {
+    for s in h.springs {
+        if s.value != s.target { return true }
+    }
+    false
+}
+
+pub fn app_slot(l: Layout, index: i32) -> Rect {
+    if index < 0 || index >= l.icons || l.icons == 0 { return rect(0,0,0,0) }
+    let a = l.apps
+    let step = a.w / l.icons
+    rect(a.x + index*step,a.y,step,a.h)
+}
+
+pub fn icon_rect(slot: Rect, amount: f64) -> Rect {
+    let a = std.num.clamp(amount,0.0,1.0)
+    let max_size = std.num.max(std.num.min(slot.w-4,slot.h-6),1)
+    let base = std.num.min(max_size,28)
+    let size = base + ((max_size-base).to_f64()*a).to_i32()
+    let lift = std.num.min((5.0*a).to_i32(),std.num.max((slot.h-size)/2-1,0))
+    rect(slot.x+(slot.w-size)/2,slot.y+(slot.h-size)/2-lift,size,size)
+}
+
+pub fn preview_panel(l: Layout, index: u64) -> Rect {
+    if index < 1 || index > l.icons.to_u64() || l.panel.h < 54 { return rect(0,0,0,0) }
+    let slot = app_slot(l,(index-1).to_i32())
+    let w = std.num.min(l.panel.w,420)
+    let left = std.num.clamp(slot.x+slot.w/2-w/2,l.panel.x,l.panel.x+l.panel.w-w)
+    rect(left,l.panel.y,w,l.panel.h)
+}
+
+pub fn preview_bridge(l: Layout, index: u64) -> Rect {
+    let p = preview_panel(l,index)
+    if p.w <= 0 { return rect(0,0,0,0) }
+    let slot = app_slot(l,(index-1).to_i32())
+    let w = std.num.min(slot.w,36)
+    rect(slot.x+(slot.w-w)/2,p.y+p.h,w,slot.y-(p.y+p.h))
+}
+
+pub fn preview_keep(l: Layout, index: u64, x: i32, y: i32) -> bool {
+    contains(preview_panel(l,index),x,y) || contains(preview_bridge(l,index),x,y)
+}
+
+pub fn preview_hit(l: Layout, index: u64, x: i32, y: i32) -> Target {
+    if contains(preview_panel(l,index),x,y) { return .App(index-1) }
+    hit(l,x,y)
+}
+
+pub fn thumbnail_rect(p: Rect, source_w: i32, source_h: i32) -> Rect {
+    if p.w < 40 || p.h < 105 || source_w <= 0 || source_h <= 0 || source_w > 65535 || source_h > 65535 { return rect(0,0,0,0) }
+    let max_w = p.w-24
+    let max_h = p.h-64
+    let w = std.num.max(std.num.min(max_w.to_i64(),max_h.to_i64()*source_w.to_i64()/source_h.to_i64()).to_i32(),1)
+    let h = std.num.max(std.num.min(max_h.to_i64(),w.to_i64()*source_h.to_i64()/source_w.to_i64()).to_i32(),1)
+    rect(p.x+(p.w-w)/2,p.y+48+(max_h-h)/2,w,h)
+}
+
+pub fn hover_height(s: State) -> i32 {
+    92 + (356.0*std.num.clamp(s.expansion.value,0.0,1.0)).to_i32()
+}
+
+pub fn visible_preview(s: State, h: HoverPreview) -> u64 {
+    if s.open { return 0 }
+    if h.index != 0 { return h.index }
+    if s.expansion.value > 0.0 { return h.last_index }
+    0
+}
