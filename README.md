@@ -1,4 +1,4 @@
-# Smooth Blood 0.5-alpha — native Windows safe preview
+# Smooth Blood 0.5.1-alpha — native Windows safe preview
 
 A Blood-first Windows overlay inspired by the open-source [Smooth](https://github.com/fursonek/smooth), pinned upstream commit `78153780636aaa78c11f034c7f5f90a358471987` (v0.4.1+). GPL-3.0-only. Not affiliated with Smooth or Microsoft.
 
@@ -8,7 +8,7 @@ A Blood-first Windows overlay inspired by the open-source [Smooth](https://githu
 
 - Blood-controlled layout, stable app hit slots, independent interruptible critically damped icon springs (28→54 logical pixels at the reference viewport), preview positioning and aspect-fit, reduced-motion mode, and app switching reducer.
 - Win32 host enumerates up to eight visible, unowned, non-cloaked top-level windows, obtains native class icons (generic fallback), and displays genuine registered DWM thumbnails. Explicit click commits only after snapshot validation; focus denial and thumbnail denial are handled. No injection, taskbar hiding, global hooks, clipboard capture or telemetry.
-- Native clock, battery, window list, Exit, Escape and Enter controls; idle refresh interval 1 second and active target timer 16 ms. These are timer settings, not achieved FPS claims.
+- Native clock, battery, window list, Exit, Escape and Enter controls; idle refresh interval 1 second and active target timer 16 ms. Active motion uses an unnamed high-resolution waitable timer when supported, otherwise native WM_TIMER; idle uses the 1s timer. A monotonic QPC clock drives native motion. These are timer settings, not achieved FPS claims. No system timer-resolution change.
 - v0.3-alpha adds PMv2 thread DPI context, coherent logical-to-physical window/pointer/drawing/DWM-region geometry, reflow on DPI and display changes, and a real Windows source-build workflow. v0.4-alpha adds a capped reusable GDI backbuffer, bounded font caching, stock DC brushes/pens, suppression of redundant self-resize events, and an isolated sustained native hover benchmark. v0.5-alpha redesigns the dock layout into centered content-sized island groups, reduces visual noise, adds clear running-window indicators, dark cool material-inspired styling and more deliberate live-preview hierarchy. Native GDI rounded gradient surfaces add restrained depth; these are opaque and are not true transparent blur or acrylic. Real window icons are queried with a bounded timeout and copied, with native class/default fallbacks. Current design uses a single overlay on the selected monitor; simultaneous multi-monitor overlays remain future work.
 
 ## Build on Windows x64

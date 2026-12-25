@@ -44,6 +44,15 @@ static struct { int px, weight; HFONT font; } font_cache[FONT_CACHE_SIZE];
 static HBRUSH background_brush;
 static uint32_t background_color;
 static UINT interval = 1000;
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static HANDLE frame_timer;
+static int high_timer_active;
+static unsigned high_timer_ticks;
+static LARGE_INTEGER monotonic_start,monotonic_freq;
+static uint64_t monotonic_last;
+static int monotonic_qpc;
 static UINT dpi = 96;
 static int requested_height = 92, geometry_pending, setting_geometry;
 static DPI_AWARENESS_CONTEXT previous_dpi_context;
@@ -164,7 +173,7 @@ static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
         case WM_KILLFOCUS: focus_lost = 1; kind = 7; return 0;
         case WM_LBUTTONUP: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 3; return 0;
         case WM_KEYDOWN: mx = (int)p; kind = 4; return 0;
-        case WM_TIMER: kind = 1; return 0;
+        case WM_TIMER: if(!high_timer_active)kind = 1; return 0;
         case WM_MOVE: if(!setting_geometry) {geometry_pending=1;kind=5;qa_note("external_move",1);} return 0;
         case WM_SIZE: shape_count=0; if(!setting_geometry) {kind = 5;qa_note("external_size",1);} return 0;
         case WM_CLOSE: DestroyWindow(h); return 0;
@@ -211,11 +220,23 @@ int sb_open(void) {
     sb_resize(requested_height);
     running = 1;
     if(!SetTimer(win,1,interval,NULL)) { DestroyWindow(win); win=NULL; if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
+    // A per-process high-resolution synchronization timer is enabled only
+    // while Blood reports active motion. Idle remains normal 1s WM_TIMER.
+    frame_timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE);
+    monotonic_qpc=QueryPerformanceFrequency(&monotonic_freq)&&monotonic_freq.QuadPart>0&&QueryPerformanceCounter(&monotonic_start);
     ShowWindow(win,SW_SHOWNOACTIVATE);
+    qa_note("high_timer_available",frame_timer?1:0);
     qa_note("dpi",dpi); qa_note("force_animation",qa_force_animation);
     return 1;
 }
+static void stop_high_timer(void) {
+    if(high_timer_active) {
+        CancelWaitableTimer(frame_timer);high_timer_active=0;
+        qa_note("high_timer_ticks",high_timer_ticks);high_timer_ticks=0;
+    }
+}
 void sb_close(void) {
+    stop_high_timer();if(frame_timer){CloseHandle(frame_timer);frame_timer=NULL;}
     sb_thumb_end(); clear_icons();
     if (win && IsWindow(win)) DestroyWindow(win);
     discard_frame(); discard_cached_art(); win = NULL; running = 0;
@@ -225,8 +246,20 @@ int sb_wait(int32_t *out, size_t n) {
     if (!running || n < 5) return 0;
     MSG msg;
     while (running && !kind && !focus_lost) {
-        int ok = GetMessageW(&msg,NULL,0,0);
-        if (ok <= 0) return 0;
+        if(high_timer_active) {
+            // Messages first: never replace the GUI queue with a timer sleep.
+            if(!PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) {
+                DWORD w=MsgWaitForMultipleObjectsEx(1,&frame_timer,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if(w==WAIT_OBJECT_0){++high_timer_ticks;kind=1;continue;}
+                if(w==WAIT_OBJECT_0+1)continue;
+                // An unavailable/failed timer must not leave the GUI stuck.
+                if(!SetTimer(win,1,16,NULL))return 0;
+                stop_high_timer();qa_note("timer_backend",0);continue;
+            }
+            if(msg.message==WM_QUIT)return 0;
+        } else {
+            int ok=GetMessageW(&msg,NULL,0,0);if(ok<=0)return 0;
+        }
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
     if (!running) return 0;
@@ -237,7 +270,16 @@ int sb_wait(int32_t *out, size_t n) {
     kind=0; focus_lost=0;
     return 1;
 }
-uint64_t sb_now(void) { return GetTickCount64(); }
+uint64_t sb_now(void) {
+    if(!monotonic_qpc)return GetTickCount64();
+    LARGE_INTEGER now;
+    if(QueryPerformanceCounter(&now)&&now.QuadPart>=monotonic_start.QuadPart) {
+        uint64_t ticks=(uint64_t)(now.QuadPart-monotonic_start.QuadPart), freq=(uint64_t)monotonic_freq.QuadPart;
+        uint64_t ms=(ticks/freq)*1000+(ticks%freq)*1000/freq;
+        if(ms>=monotonic_last)monotonic_last=ms;
+    }
+    return monotonic_last;
+}
 int sb_reduced(void) {
     if(qa_fixture_pid&&qa_force_animation)return 0; // explicit synthetic CI only, never changes OS preference
     BOOL enabled = FALSE;
@@ -245,7 +287,20 @@ int sb_reduced(void) {
 }
 void sb_rate(int active) {
     UINT next = active ? 16 : 1000;
-    if (next != interval && SetTimer(win,1,next,NULL)) { interval=next; qa_last_active_present.QuadPart=0; qa_note("timer_interval",next); }
+    if(next==interval)return;
+    if(active&&frame_timer) {
+        LARGE_INTEGER due;due.QuadPart=-160000; // relative 16 ms, 100 ns units
+        if(SetWaitableTimer(frame_timer,&due,16,NULL,NULL,FALSE)) {
+            high_timer_active=1;high_timer_ticks=0;KillTimer(win,1);
+            interval=next;qa_last_active_present.QuadPart=0;qa_note("timer_interval",next);qa_note("timer_backend",1);return;
+        }
+    }
+    // Install the conventional timer before canceling active high-res work;
+    // if it fails keep the existing timer and retry on the next event.
+    if(SetTimer(win,1,next,NULL)) {
+        stop_high_timer();interval=next;qa_last_active_present.QuadPart=0;qa_note("timer_interval",next);
+        if(active)qa_note("timer_backend",0);
+    }
 }
 void sb_resize(int height) {
     requested_height=height;

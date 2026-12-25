@@ -281,6 +281,10 @@ def main(exe,out):
             assert len(gaps)>=250,('insufficient active draw cadence samples',len(gaps))
             m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 synthetic hover/leave transitions; actual timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
             m['cpu_draw_p95_target_met']=m['active_draw_cpu_wall_ms']['p95']<=16.7
+            m['high_timer_available']='SB_QA high_timer_available 1' in warmup
+            m['high_timer_activations']=measured.count('SB_QA timer_backend 1')
+            m['fallback_timer_activations']=measured.count('SB_QA timer_backend 0')
+            m['high_timer_ticks']=sum(int(v) for v in re.findall(r'^SB_QA high_timer_ticks (\d+)$',measured,re.M))
             resources_after=native_resources(u,app.pid);m['native_objects_before']=resources_before;m['native_objects_after']=resources_after
             assert resources_after==resources_before,('native object count changed after settled warm cycles',resources_before,resources_after)
             # Verify cold/warm allocation reuse: a fixed monitor/DPI should reuse
