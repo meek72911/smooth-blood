@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#define D2D_USE_C_DEFINITIONS
+#include <d2d1.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -57,7 +59,7 @@ static UINT dpi = 96;
 static int requested_height = 92, geometry_pending, setting_geometry;
 static DPI_AWARENESS_CONTEXT previous_dpi_context;
 static DWORD qa_fixture_pid;
-static int qa_force_animation;
+static int qa_force_animation,qa_force_gdi;
 static LARGE_INTEGER qa_start,qa_freq,qa_last_active_present;
 // Explicit, isolated QA mode limits discovery to the synthetic fixture process.
 // Nothing is logged in normal use, and no window titles are ever logged.
@@ -73,10 +75,93 @@ static int qa_setup(void) {
     if(!v) return 0;
     qa_fixture_pid=(DWORD)v;
     WCHAR force[2]; qa_force_animation=GetEnvironmentVariableW(L"SB_QA_FORCE_ANIMATION",force,2)==1&&force[0]==L'1';
+    qa_force_gdi=GetEnvironmentVariableW(L"SB_QA_FORCE_GDI",force,2)==1&&force[0]==L'1';
     return QueryPerformanceFrequency(&qa_freq)&&qa_freq.QuadPart>0;
 }
 static void qa_note(const char *tag,unsigned value) {
     if(qa_fixture_pid) { printf("SB_QA %s %u\n",tag,value); fflush(stdout); }
+}
+// Cached native Direct2D material tiles. Opaque, per-primitive antialiasing,
+// not a DWM acrylic/backdrop claim. GDI keeps its independent fallback and
+// remains the text, icon, present and live-thumbnail compatible host.
+#define MATERIAL_SLOTS 8u
+#define MATERIAL_MAX_PIXELS (512u*1024u) // <=2MiB/tile, <=16MiB cache total at 32bpp
+static struct MaterialTile {
+    HDC dc; HBITMAP bitmap,previous;
+    int w,h,radius;uint32_t top,bottom,edge,bg;uint64_t age;
+} material_tiles[MATERIAL_SLOTS];
+static ID2D1Factory *material_factory;
+static uint64_t material_age;
+static int material_disabled;
+static void release_com(void *p) { if(p) { IUnknown *u=(IUnknown*)p;u->lpVtbl->Release(u); } }
+static void release_material(struct MaterialTile *t) {
+    if(t->dc){if(t->previous&&t->previous!=HGDI_ERROR)SelectObject(t->dc,t->previous);DeleteDC(t->dc);}
+    if(t->bitmap)DeleteObject(t->bitmap);
+    memset(t,0,sizeof(*t));
+}
+static void discard_materials(void) {
+    for(unsigned i=0;i<MATERIAL_SLOTS;++i)release_material(&material_tiles[i]);
+    release_com(material_factory);material_factory=NULL;material_disabled=0;material_age=0;
+}
+static D2D1_COLOR_F material_color(uint32_t v) {
+    D2D1_COLOR_F c={(float)(v&255)/255.0f,(float)((v>>8)&255)/255.0f,(float)((v>>16)&255)/255.0f,1.0f};return c;
+}
+static int paint_material(struct MaterialTile *tile) {
+    // Native DCRenderTarget uses an owned compatible bitmap, never screen capture.
+    // A temporary render target is released before the bitmap can be evicted.
+    static const IID iid_factory={0x06152247,0x6f50,0x465a,{0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07}};
+    if(!material_factory&&FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,&iid_factory,NULL,(void**)&material_factory)))return 0;
+    if(!material_factory)return 0;
+    ID2D1DCRenderTarget *target=NULL;ID2D1GradientStopCollection *stops=NULL;
+    ID2D1LinearGradientBrush *gradient=NULL;ID2D1SolidColorBrush *outline=NULL;
+    D2D1_RENDER_TARGET_PROPERTIES props={D2D1_RENDER_TARGET_TYPE_SOFTWARE,{DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE},96.0f,96.0f,D2D1_RENDER_TARGET_USAGE_NONE,D2D1_FEATURE_LEVEL_DEFAULT};
+    HRESULT hr=material_factory->lpVtbl->CreateDCRenderTarget(material_factory,&props,&target);
+    if(FAILED(hr)||!target)goto done;
+    ID2D1RenderTarget *rt=(ID2D1RenderTarget*)target;
+    RECT bounds={0,0,tile->w,tile->h};
+    hr=target->lpVtbl->BindDC(target,tile->dc,&bounds);if(FAILED(hr))goto done;
+    D2D1_GRADIENT_STOP gs[2]={{0.0f,material_color(tile->top)},{1.0f,material_color(tile->bottom)}};
+    hr=rt->lpVtbl->CreateGradientStopCollection(rt,gs,2,D2D1_GAMMA_2_2,D2D1_EXTEND_MODE_CLAMP,&stops);if(FAILED(hr)||!stops)goto done;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES gp={{0.0f,0.0f},{0.0f,(float)tile->h}};
+    hr=rt->lpVtbl->CreateLinearGradientBrush(rt,&gp,NULL,stops,&gradient);if(FAILED(hr)||!gradient)goto done;
+    D2D1_COLOR_F border=material_color(tile->edge),bg=material_color(tile->bg);
+    hr=rt->lpVtbl->CreateSolidColorBrush(rt,&border,NULL,&outline);if(FAILED(hr)||!outline)goto done;
+    float rad=(float)tile->radius*0.5f,max=(float)(tile->w<tile->h?tile->w:tile->h)*0.5f;
+    if(rad>max)rad=max;
+    D2D1_ROUNDED_RECT rr={{0.5f,0.5f,(float)tile->w-0.5f,(float)tile->h-0.5f},rad,rad};
+    rt->lpVtbl->SetAntialiasMode(rt,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->lpVtbl->BeginDraw(rt);rt->lpVtbl->Clear(rt,&bg);
+    rt->lpVtbl->FillRoundedRectangle(rt,&rr,(ID2D1Brush*)gradient);
+    rt->lpVtbl->DrawRoundedRectangle(rt,&rr,(ID2D1Brush*)outline,1.0f,NULL);
+    hr=rt->lpVtbl->EndDraw(rt,NULL,NULL);
+ done:;
+    int ok=SUCCEEDED(hr)&&outline&&gradient&&stops&&target;
+    release_com(outline);release_com(gradient);release_com(stops);release_com(target);
+    return ok;
+}
+static int cached_material(RECT r,int radius,uint32_t top,uint32_t bottom,uint32_t edge) {
+    int w=r.right-r.left,h=r.bottom-r.top;
+    if(qa_force_gdi||material_disabled||w<2||h<2||(uint64_t)w*(uint64_t)h>MATERIAL_MAX_PIXELS)return 0;
+    unsigned replace=0;
+    for(unsigned i=0;i<MATERIAL_SLOTS;++i) {
+        struct MaterialTile *t=&material_tiles[i];
+        if(t->dc&&t->w==w&&t->h==h&&t->radius==radius&&t->top==top&&t->bottom==bottom&&t->edge==edge&&t->bg==background_color) {
+            t->age=++material_age;
+            if(BitBlt(frame,r.left,r.top,w,h,t->dc,0,0,SRCCOPY))return 1;
+            release_material(t);material_disabled=1;qa_note("material_d2d_blit_fail",1);return 0;
+        }
+        if(!t->dc||t->age<material_tiles[replace].age)replace=i;
+    }
+    struct MaterialTile fresh={0};fresh.w=w;fresh.h=h;fresh.radius=radius;fresh.top=top;fresh.bottom=bottom;fresh.edge=edge;fresh.bg=background_color;
+    fresh.dc=CreateCompatibleDC(frame);fresh.bitmap=CreateCompatibleBitmap(frame,w,h);
+    if(fresh.dc&&fresh.bitmap)fresh.previous=(HBITMAP)SelectObject(fresh.dc,fresh.bitmap);
+    if(!fresh.dc||!fresh.bitmap||!fresh.previous||fresh.previous==HGDI_ERROR||!paint_material(&fresh)) {
+        release_material(&fresh);material_disabled=1;qa_note("material_d2d_unavailable",1);return 0;
+    }
+    fresh.age=++material_age;release_material(&material_tiles[replace]);material_tiles[replace]=fresh;
+    qa_note("material_d2d_render",1);
+    if(BitBlt(frame,r.left,r.top,w,h,fresh.dc,0,0,SRCCOPY))return 1;
+    release_material(&material_tiles[replace]);material_disabled=1;qa_note("material_d2d_blit_fail",1);return 0;
 }
 void sb_resize(int height);
 static int px(int v) { return sb_px(v,dpi); }
@@ -226,7 +311,7 @@ int sb_open(void) {
     monotonic_qpc=QueryPerformanceFrequency(&monotonic_freq)&&monotonic_freq.QuadPart>0&&QueryPerformanceCounter(&monotonic_start);
     ShowWindow(win,SW_SHOWNOACTIVATE);
     qa_note("high_timer_available",frame_timer?1:0);
-    qa_note("dpi",dpi); qa_note("force_animation",qa_force_animation);
+    qa_note("dpi",dpi); qa_note("force_animation",qa_force_animation);qa_note("force_gdi",qa_force_gdi);
     return 1;
 }
 static void stop_high_timer(void) {
@@ -239,7 +324,7 @@ void sb_close(void) {
     stop_high_timer();if(frame_timer){CloseHandle(frame_timer);frame_timer=NULL;}
     sb_thumb_end(); clear_icons();
     if (win && IsWindow(win)) DestroyWindow(win);
-    discard_frame(); discard_cached_art(); win = NULL; running = 0;
+    discard_materials();discard_frame(); discard_cached_art(); win = NULL; running = 0;
     if(previous_dpi_context) { SetThreadDpiAwarenessContext(previous_dpi_context); previous_dpi_context=NULL; }
 }
 int sb_wait(int32_t *out, size_t n) {
@@ -345,6 +430,7 @@ static TRIVERTEX gradient_vertex(LONG x,LONG y,uint32_t c) {
 void sb_surface(int x,int y,int w,int h,int radius,uint32_t top,uint32_t bottom,uint32_t edge) {
     if(!frame||w<1||h<1)return;
     RECT r=physical_rect(x,y,w,h);int rad=px(radius);
+    if(cached_material(r,rad,top,bottom,edge))return;
     HRGN region=CreateRoundRectRgn(r.left,r.top,r.right,r.bottom,rad,rad);
     int saved=region?SaveDC(frame):0;BOOL painted=FALSE;
     if(saved&&ExtSelectClipRgn(frame,region,RGN_AND)!=ERROR) {

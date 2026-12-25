@@ -229,7 +229,7 @@ def main(exe,out):
     require_ci()
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
     u=api();app=fix=None;h=None;motion_mode=False;logpath=out/'diagnostics.log'
-    report={'status':'FAIL','limitations':['Synthetic window input; no physical mouse interaction','Owned GDI surface only; actual DWM composition not captured','draw_us is begin-render-to-BitBlt CPU wall time, not display FPS or GPU timings','One monitor/DPI on CI; physical multi-monitor/hardware performance unverified']}
+    report={'status':'FAIL','limitations':['Synthetic window input; no physical mouse interaction','Owned GDI/Direct2D surface only; actual DWM composition not captured','draw_us is begin-render-to-BitBlt CPU wall time, not display FPS or GPU timings','One monitor/DPI on CI; physical multi-monitor/hardware performance unverified']}
     def lines():return logpath.read_text(errors='replace') if logpath.exists() else ''
     def snapshot(name):
         capenv=dict(os.environ,SB_QA_CAPTURE_PID=str(app.pid),SB_QA_FIXTURE_PID=str(fix.pid),SB_QA_CAPTURE_EXE=str(Path(exe).resolve()))
@@ -245,11 +245,13 @@ def main(exe,out):
         wait_for(lambda:owned(u,fix.pid,'Static'))
         env=dict(os.environ,SB_QA_FIXTURE_PID=str(fix.pid))
         with logpath.open('wb') as log:
-            app=subprocess.Popen([str(Path(exe).resolve())],stdout=log,stderr=log,env=env)
+            app=subprocess.Popen([str(Path(exe).resolve())],stdout=log,stderr=log,env=dict(env,SB_QA_FORCE_GDI="1"))
             h=wait_for(lambda:owned(u,app.pid,'SmoothBloodPreview'))
             wait_for(lambda:'SB_QA windows 1' in lines() and 'SB_QA draw_us ' in lines())
             x,y,w,height=rect(u,h);dpi=u.GetDpiForWindow(h);assert dpi>=96
             report['dpi']=dpi;report['initial_window_size']=[w,height]
+            assert 'SB_QA force_gdi 1' in lines() and 'SB_QA material_d2d_render 1' not in lines()
+            report['forced_gdi_fallback']=True
             report['collapsed_screenshot']=snapshot('collapsed.png')
             # Mirror the core layout at the actual logical client size. There is
             # exactly one synthetic eligible window, so its slot spans the app tile.
@@ -300,6 +302,14 @@ def main(exe,out):
             m['high_timer_activations']=measured.count('SB_QA timer_backend 1')
             m['fallback_timer_activations']=measured.count('SB_QA timer_backend 0')
             m['high_timer_ticks']=sum(int(v) for v in re.findall(r'^SB_QA high_timer_ticks (\d+)$',measured,re.M))
+            m['d2d_material_cold_tiles']=warmup.count('SB_QA material_d2d_render 1')
+            cold_draws=measures(warmup,'draw_us');assert cold_draws
+            m['d2d_first_draw_cpu_wall_ms']=cold_draws[0]
+            m['d2d_warmup_max_draw_cpu_wall_ms']=max(cold_draws)
+            m['d2d_material_warm_tile_allocations']=measured.count('SB_QA material_d2d_render 1')
+            assert m['d2d_material_cold_tiles']>=3, 'native Direct2D material backend not proven'
+            assert m['d2d_material_warm_tile_allocations']==0, 'stable material cache reallocated'
+            assert 'SB_QA material_d2d_unavailable 1' not in lines() and 'SB_QA material_d2d_blit_fail 1' not in lines(), 'native Direct2D fallback activated unexpectedly'
             resources_after=native_resources(u,app.pid);m['native_objects_before']=resources_before;m['native_objects_after']=resources_after
             assert resources_after==resources_before,('native object count changed after settled warm cycles',resources_before,resources_after)
             # Verify cold/warm allocation reuse: a fixed monitor/DPI should reuse
@@ -338,7 +348,8 @@ def main(exe,out):
             wait_for(lambda:'SB_QA dispatch_kind 3' in lines()[len(before):])
             time.sleep(.4)
             assert app.poll() is None and rect(u,h)[3]==height and 'SB_QA thumbnail_open 1' not in lines()
-            report['multi_app_visual']={'synthetic_window_count':4,'dpi':dpi,'control_divider_click_noop':True,'collapsed':snapshot('multi-collapsed.png')}
+            assert lines().count('SB_QA material_d2d_render 1')>=3 and 'SB_QA material_d2d_unavailable 1' not in lines() and 'SB_QA material_d2d_blit_fail 1' not in lines()
+            report['multi_app_visual']={'synthetic_window_count':4,'dpi':dpi,'control_divider_click_noop':True,'direct2d_material':True,'collapsed':snapshot('multi-collapsed.png')}
             hover_at(*first_icon_center(w,height,dpi,4))
             wait_for(lambda:'SB_QA thumbnail_open 1' in lines() and 'SB_QA thumbnail_move 1' in lines(),10)
             wait_for(lambda:rect(u,h)[3]>height*2,10);time.sleep(.4)

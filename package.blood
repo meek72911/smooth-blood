@@ -9,7 +9,7 @@ Package {
         linux: Link { c_sources: ["platform/test_host.c"] }
         windows: Link {
             c_sources: ["platform/win32.c", "platform/dpi_math.c"]
-            libs: ["user32","gdi32","dwmapi","msimg32"]
+            libs: ["user32","gdi32","dwmapi","msimg32","d2d1"]
         }
     }
 }
