@@ -143,18 +143,19 @@ static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
             geometry_pending=1; shape_count=0; kind=5; return 0;
         case WM_MOUSEMOVE: {
             mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l));
+            qa_note("mouse_move",1);
             TRACKMOUSEEVENT t = {sizeof(t),TME_LEAVE,h,0};
             if(!qa_fixture_pid) TrackMouseEvent(&t); // isolated QA sends explicit leave; normal tracking unchanged
             kind = 2; return 0;
         }
-        case WM_MOUSELEAVE: mx = my = -1; kind = 2; return 0;
+        case WM_MOUSELEAVE: mx = my = -1; kind = 2; qa_note("mouse_leave",1); return 0;
         case WM_LBUTTONDOWN: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 6; return 0;
         case WM_KILLFOCUS: focus_lost = 1; kind = 7; return 0;
         case WM_LBUTTONUP: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 3; return 0;
         case WM_KEYDOWN: mx = (int)p; kind = 4; return 0;
         case WM_TIMER: kind = 1; return 0;
-        case WM_MOVE: if(!setting_geometry) {geometry_pending=1;kind=5;} return 0;
-        case WM_SIZE: shape_count=0; if(!setting_geometry) kind = 5; return 0;
+        case WM_MOVE: if(!setting_geometry) {geometry_pending=1;kind=5;qa_note("external_move",1);} return 0;
+        case WM_SIZE: shape_count=0; if(!setting_geometry) {kind = 5;qa_note("external_size",1);} return 0;
         case WM_CLOSE: DestroyWindow(h); return 0;
         case WM_DESTROY: running = 0; PostQuitMessage(0); return 0;
     }
@@ -221,6 +222,7 @@ int sb_wait(int32_t *out, size_t n) {
     if(geometry_pending) { geometry_pending=0; sb_resize(requested_height); }
     RECT r = {0}; GetClientRect(win,&r);
     out[0]=focus_lost?7:kind; out[1]=mx; out[2]=my; out[3]=sb_dip_size(r.right,dpi); out[4]=sb_dip_size(r.bottom,dpi);
+    if(qa_fixture_pid)qa_note("dispatch_kind",(unsigned)out[0]);
     kind=0; focus_lost=0;
     return 1;
 }
@@ -232,7 +234,7 @@ int sb_reduced(void) {
 }
 void sb_rate(int active) {
     UINT next = active ? 16 : 1000;
-    if (next != interval && SetTimer(win,1,next,NULL)) { interval=next; qa_last_active_present.QuadPart=0; }
+    if (next != interval && SetTimer(win,1,next,NULL)) { interval=next; qa_last_active_present.QuadPart=0; qa_note("timer_interval",next); }
 }
 void sb_resize(int height) {
     requested_height=height;
@@ -240,6 +242,7 @@ void sb_resize(int height) {
     RECT r = {0};
     if (GetWindowRect(win,&r) && (r.left!=x||r.top!=y||r.right!=x+w||r.bottom!=y+h)) {
         setting_geometry=1; SetWindowPos(win,NULL,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE); setting_geometry=0;
+        qa_note("requested_height_px",(unsigned)h); RECT actual={0};if(GetClientRect(win,&actual))qa_note("client_height_px",(unsigned)actual.bottom);
     }
 }
 int sb_begin(int32_t *out,size_t n,uint32_t color) {

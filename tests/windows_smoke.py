@@ -277,7 +277,15 @@ def main(exe,out):
             after=u.FindWindowW('Shell_TrayWnd',None);report['native_taskbar_visible_after_motion']=bool(after and u.IsWindowVisible(after));assert report['native_taskbar_visible_after_motion']==taskbar_before
             report['status']='PASS' 
     except Exception as e:
-        report['error']=f'{type(e).__name__}: {e}';raise
+        report['error']=f'{type(e).__name__}: {e}'
+        # Only numeric counters, no window titles, paths, or full process logs.
+        events=re.findall(r'^SB_QA ([a-z_]+) ([0-9]+)$',lines(),re.M)
+        from collections import Counter
+        report['qa_event_counts']=dict(Counter(k for k,v in events))
+        report['qa_geometry_input_trace']=[dict(event=k,value=int(v)) for k,v in events if k in ('mouse_move','mouse_leave','external_move','external_size','requested_height_px','client_height_px','timer_interval')][-180:]
+        report['qa_recent_dispatch']=[int(v) for k,v in events if k=='dispatch_kind'][-60:]
+        if h and app and owner(u,h)==app.pid:report['failure_window_size']=list(rect(u,h)[2:])
+        raise
     finally:
         stop(app);stop(fix)
         (out/'report.json').write_text(json.dumps(report,indent=2),encoding='utf8')
