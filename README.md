@@ -1,4 +1,4 @@
-# Smooth Blood 0.3-alpha — native Windows safe preview
+# Smooth Blood 0.4-alpha — native Windows safe preview
 
 A Blood-first Windows overlay inspired by the open-source [Smooth](https://github.com/fursonek/smooth), pinned upstream commit `78153780636aaa78c11f034c7f5f90a358471987` (v0.4.1+). GPL-3.0-only. Not affiliated with Smooth or Microsoft.
 
@@ -9,7 +9,7 @@ A Blood-first Windows overlay inspired by the open-source [Smooth](https://githu
 - Blood-controlled layout, stable app hit slots, independent interruptible critically damped icon springs (28→54 logical pixels at the reference viewport), preview positioning and aspect-fit, reduced-motion mode, and app switching reducer.
 - Win32 host enumerates up to eight visible, unowned, non-cloaked top-level windows, obtains native class icons (generic fallback), and displays genuine registered DWM thumbnails. Explicit click commits only after snapshot validation; focus denial and thumbnail denial are handled. No injection, taskbar hiding, global hooks, clipboard capture or telemetry.
 - Native clock, battery, window list, Exit, Escape and Enter controls; idle refresh interval 1 second and active target timer 16 ms. These are timer settings, not achieved FPS claims.
-- v0.3-alpha adds PMv2 thread DPI context, coherent logical-to-physical window/pointer/drawing/DWM-region geometry, reflow on DPI and display changes, and a real Windows source-build workflow. Current design uses a single overlay on the selected monitor; simultaneous multi-monitor overlays remain future work.
+- v0.3-alpha adds PMv2 thread DPI context, coherent logical-to-physical window/pointer/drawing/DWM-region geometry, reflow on DPI and display changes, and a real Windows source-build workflow. v0.4-alpha adds a capped reusable GDI backbuffer, bounded font caching, stock DC brushes/pens, suppression of redundant self-resize events, and an isolated sustained native hover benchmark. Current design uses a single overlay on the selected monitor; simultaneous multi-monitor overlays remain future work.
 
 ## Build on Windows x64
 
@@ -26,7 +26,7 @@ The build checks the compiler version and source, links the native `SmoothBlood-
 - Linux `blood check`, 14 Blood native core tests, and five deterministic host journeys cover normal, focus denial, DWM denial, both denial and render-begin denial. These journeys exercise the real Blood app logic with simulated OS results; they do not prove Windows drawing.
 - Native C DPI regression checks the exact shared coordinate implementation at 96, 120, 144, 168, 192, 240, 288, 384 and 768 DPI (`cc -std=c11 -Wall -Wextra -Werror -O2 tests/dpi_math.c platform/dpi_math.c -o dpi-test`).
 - The Windows source uses documented Win32 APIs through a narrow C adapter. The host may be compiled into a COFF object on Linux using compatible Windows headers; this does not prove MSVC SDK linkage or real Windows runtime behavior.
-- The CI-only acceptance driver spawns a synthetic fixture, limits app discovery to that fixture PID, targets only its own HWND, checks DWM registration/update/unregister, explicitly closes the test app, and checks that the native taskbar's visibility remains unchanged. It records GDI-only owned-window screenshots and render-to-BitBlt CPU timings; no physical input, composited thumbnail pixels, GPU timings, hardware FPS or multi-monitor claim. Run only in an isolated Windows CI desktop; the harness refuses ordinary local invocations.
+- The CI-only acceptance driver spawns a synthetic fixture, limits app discovery to that fixture PID, targets only its own HWND, checks DWM registration/update/unregister, explicitly closes the test app, and checks that the native taskbar's visibility remains unchanged. It records GDI-only owned-window screenshots, a 16-cycle real Win32 hover/leave benchmark with at least 300 active draw samples after two warmup cycles, resource allocation checks, and render-to-BitBlt CPU timings plus active completion gaps (not display frames); no physical input, composited thumbnail pixels, GPU timings, hardware FPS or multi-monitor claim. Run only in an isolated Windows CI desktop; the harness refuses ordinary local invocations.
 
 ## Source
 

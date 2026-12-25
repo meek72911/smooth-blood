@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <wchar.h>
 // Declared here so Blood's native source staging needs no additional include path.
 unsigned sb_dpi_safe(unsigned dpi);
 int sb_px(int dip, unsigned dpi);
@@ -35,23 +36,34 @@ static int title_lens[8];
 static unsigned count;
 static HDC frame;
 static HBITMAP bitmap, previous;
-static int fw, fh, running, kind, mx, my, focus_lost;
+static int fw, fh, capw, caph, running, kind, mx, my, focus_lost;
+// Geometry resource budget: reserve the normal expanded surface once, but cap at 64 MiB.
+#define MAX_BACKBUFFER_PIXELS (16u*1024u*1024u)
+#define FONT_CACHE_SIZE 24
+static struct { int px, weight; HFONT font; } font_cache[FONT_CACHE_SIZE];
+static HBRUSH background_brush;
+static uint32_t background_color;
 static UINT interval = 1000;
 static UINT dpi = 96;
-static int requested_height = 92, geometry_pending;
+static int requested_height = 92, geometry_pending, setting_geometry;
 static DPI_AWARENESS_CONTEXT previous_dpi_context;
 static DWORD qa_fixture_pid;
-static LARGE_INTEGER qa_start,qa_freq;
+static int qa_force_animation;
+static LARGE_INTEGER qa_start,qa_freq,qa_last_active_present;
 // Explicit, isolated QA mode limits discovery to the synthetic fixture process.
 // Nothing is logged in normal use, and no window titles are ever logged.
 static int qa_setup(void) {
     WCHAR digits[16]; DWORD n=GetEnvironmentVariableW(L"SB_QA_FIXTURE_PID",digits,16);
     if(!n) return 1;
-    if(n>=16) return 0;
+    // QA opt-in is a CI test contract, not an OS security boundary. Fail closed
+    // for ordinary desktop invocations supplying synthetic-test variables.
+    WCHAR ci[8]; DWORD ci_n=GetEnvironmentVariableW(L"GITHUB_ACTIONS",ci,8);
+    if(ci_n!=4||wcscmp(ci,L"true")!=0||n>=16) return 0;
     uint64_t v=0;
     for(DWORD i=0;i<n;++i) { if(digits[i]<L'0'||digits[i]>L'9') return 0; v=v*10+(digits[i]-L'0'); if(v>UINT32_MAX) return 0; }
     if(!v) return 0;
     qa_fixture_pid=(DWORD)v;
+    WCHAR force[2]; qa_force_animation=GetEnvironmentVariableW(L"SB_QA_FORCE_ANIMATION",force,2)==1&&force[0]==L'1';
     return QueryPerformanceFrequency(&qa_freq)&&qa_freq.QuadPart>0;
 }
 static void qa_note(const char *tag,unsigned value) {
@@ -68,7 +80,43 @@ static void discard_frame(void) {
     if (frame) { if(previous && previous!=HGDI_ERROR) SelectObject(frame, previous); DeleteDC(frame); frame = NULL; }
     previous = NULL;
     if (bitmap) { DeleteObject(bitmap); bitmap = NULL; }
-    fw = fh = 0;
+    fw = fh = capw = caph = 0;
+}
+static void discard_cached_art(void) {
+    for(unsigned i=0;i<FONT_CACHE_SIZE;++i) {
+        if(font_cache[i].font) { DeleteObject(font_cache[i].font); font_cache[i].font=NULL; }
+    }
+    if(background_brush){DeleteObject(background_brush);background_brush=NULL;}
+}
+static int ensure_frame(int w,int h) {
+    if(w<1||h<1||(uint64_t)w*(uint64_t)h>MAX_BACKBUFFER_PIXELS) return 0;
+    if(frame&&w<=capw&&h<=caph) { fw=w;fh=h;return 1; }
+    int want_h=px(448);if(want_h<h)want_h=h;
+    int max_h=(int)(MAX_BACKBUFFER_PIXELS/(unsigned)w);if(want_h>max_h)want_h=max_h;
+    HDC dc=GetDC(win);if(!dc)return 0;
+    HDC new_dc=CreateCompatibleDC(dc);HBITMAP new_bitmap=CreateCompatibleBitmap(dc,w,want_h);
+    ReleaseDC(win,dc);
+    if(!new_dc||!new_bitmap) {if(new_dc)DeleteDC(new_dc);if(new_bitmap)DeleteObject(new_bitmap);return 0;}
+    HGDIOBJ old=SelectObject(new_dc,new_bitmap);
+    if(!old||old==HGDI_ERROR){DeleteDC(new_dc);DeleteObject(new_bitmap);return 0;}
+    discard_frame();frame=new_dc;bitmap=new_bitmap;previous=(HBITMAP)old;
+    fw=w;fh=h;capw=w;caph=want_h;
+    qa_note("backbuffer_alloc",1);
+    return 1;
+}
+static HFONT get_font(int physical_px,int weight,int *transient) {
+    int free_slot=-1;
+    for(unsigned i=0;i<FONT_CACHE_SIZE;++i) {
+        if(font_cache[i].font&&font_cache[i].px==physical_px&&font_cache[i].weight==weight)return font_cache[i].font;
+        if(!font_cache[i].font&&free_slot<0)free_slot=(int)i;
+    }
+    HFONT font=CreateFontW(-physical_px,0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                          CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    if(!font)return NULL;
+    qa_note("font_alloc",1);
+    if(free_slot>=0) {font_cache[free_slot].px=physical_px;font_cache[free_slot].weight=weight;font_cache[free_slot].font=font;}
+    else *transient=1;
+    return font;
 }
 static int copy_frame(HDC dc) {
     return frame && fw && fh && BitBlt(dc,0,0,fw,fh,frame,0,0,SRCCOPY);
@@ -88,7 +136,7 @@ static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
         case WM_DPICHANGED: {
             dpi=sb_dpi_safe(HIWORD(p)); shape_count=0;
             const RECT *r=(const RECT *)l;
-            if(r) SetWindowPos(h,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+            if(r) { setting_geometry=1; SetWindowPos(h,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE); setting_geometry=0; }
             geometry_pending=1; kind=5; return 0;
         }
         case WM_DISPLAYCHANGE: case WM_SETTINGCHANGE:
@@ -105,7 +153,8 @@ static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
         case WM_LBUTTONUP: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 3; return 0;
         case WM_KEYDOWN: mx = (int)p; kind = 4; return 0;
         case WM_TIMER: kind = 1; return 0;
-        case WM_SIZE: shape_count=0; kind = 5; return 0;
+        case WM_MOVE: if(!setting_geometry) {geometry_pending=1;kind=5;} return 0;
+        case WM_SIZE: shape_count=0; if(!setting_geometry) kind = 5; return 0;
         case WM_CLOSE: DestroyWindow(h); return 0;
         case WM_DESTROY: running = 0; PostQuitMessage(0); return 0;
     }
@@ -151,13 +200,13 @@ int sb_open(void) {
     running = 1;
     if(!SetTimer(win,1,interval,NULL)) { DestroyWindow(win); win=NULL; if(previous_dpi_context) SetThreadDpiAwarenessContext(previous_dpi_context); return 0; }
     ShowWindow(win,SW_SHOWNOACTIVATE);
-    qa_note("dpi",dpi);
+    qa_note("dpi",dpi); qa_note("force_animation",qa_force_animation);
     return 1;
 }
 void sb_close(void) {
     sb_thumb_end(); clear_icons();
     if (win && IsWindow(win)) DestroyWindow(win);
-    discard_frame(); win = NULL; running = 0;
+    discard_frame(); discard_cached_art(); win = NULL; running = 0;
     if(previous_dpi_context) { SetThreadDpiAwarenessContext(previous_dpi_context); previous_dpi_context=NULL; }
 }
 int sb_wait(int32_t *out, size_t n) {
@@ -177,19 +226,21 @@ int sb_wait(int32_t *out, size_t n) {
 }
 uint64_t sb_now(void) { return GetTickCount64(); }
 int sb_reduced(void) {
+    if(qa_fixture_pid&&qa_force_animation)return 0; // explicit synthetic CI only, never changes OS preference
     BOOL enabled = FALSE;
     return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) || !enabled;
 }
 void sb_rate(int active) {
     UINT next = active ? 16 : 1000;
-    if (next != interval && SetTimer(win,1,next,NULL)) interval=next;
+    if (next != interval && SetTimer(win,1,next,NULL)) { interval=next; qa_last_active_present.QuadPart=0; }
 }
 void sb_resize(int height) {
     requested_height=height;
     int x,y,w,h; geometry(height,&x,&y,&w,&h);
     RECT r = {0};
-    if (GetWindowRect(win,&r) && (r.left!=x||r.top!=y||r.right!=x+w||r.bottom!=y+h))
-        SetWindowPos(win,NULL,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+    if (GetWindowRect(win,&r) && (r.left!=x||r.top!=y||r.right!=x+w||r.bottom!=y+h)) {
+        setting_geometry=1; SetWindowPos(win,NULL,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE); setting_geometry=0;
+    }
 }
 int sb_begin(int32_t *out,size_t n,uint32_t color) {
     if (n < 2 || !running) return 0;
@@ -197,46 +248,40 @@ int sb_begin(int32_t *out,size_t n,uint32_t color) {
     if(qa_fixture_pid) QueryPerformanceCounter(&qa_start);
     RECT r = {0}; if (!GetClientRect(win,&r) || r.right<1 || r.bottom<1) return 0;
     out[0]=sb_dip_size(r.right,dpi); out[1]=sb_dip_size(r.bottom,dpi);
-    if (fw!=r.right || fh!=r.bottom || !frame) {
-        discard_frame();
-        HDC dc=GetDC(win); if (!dc) return 0;
-        frame=CreateCompatibleDC(dc); bitmap=CreateCompatibleBitmap(dc,r.right,r.bottom);
-        ReleaseDC(win,dc);
-        if (!frame||!bitmap) { discard_frame(); return 0; }
-        previous=SelectObject(frame,bitmap);
-        if(!previous || previous==HGDI_ERROR) { discard_frame(); return 0; }
-        fw=r.right; fh=r.bottom;
+    if(!ensure_frame(r.right,r.bottom))return 0;
+    if(!background_brush||background_color!=color) {
+        HBRUSH brush=CreateSolidBrush(color);if(!brush)return 0;
+        if(background_brush)DeleteObject(background_brush);
+        background_brush=brush;background_color=color;
     }
-    HBRUSH fill=CreateSolidBrush(color);
-    if (!fill) return 0;
-    FillRect(frame,&r,fill); DeleteObject(fill);
+    if(!FillRect(frame,&r,background_brush))return 0;
     return 1;
 }
 void sb_round(int x,int y,int w,int h,int radius,uint32_t fill,uint32_t line) {
     if (!frame || w<1 || h<1) return;
     RECT r=physical_rect(x,y,w,h); int rad=px(radius);
-    HBRUSH brush=CreateSolidBrush(fill); HPEN pen=CreatePen(PS_SOLID,1,line);
-    if(!brush||!pen) { if(brush) DeleteObject(brush); if(pen) DeleteObject(pen); return; }
-    HGDIOBJ b=SelectObject(frame,brush), p=SelectObject(frame,pen);
-    if(b && b!=HGDI_ERROR && p && p!=HGDI_ERROR) RoundRect(frame,r.left,r.top,r.right,r.bottom,rad,rad);
+    // Stock DC pen/brush avoid creating and destroying two GDI handles per tile.
+    HGDIOBJ b=SelectObject(frame,GetStockObject(DC_BRUSH)), p=SelectObject(frame,GetStockObject(DC_PEN));
+    if(b && b!=HGDI_ERROR && p && p!=HGDI_ERROR) {
+        if(SetDCBrushColor(frame,fill)!=CLR_INVALID && SetDCPenColor(frame,line)!=CLR_INVALID)
+            RoundRect(frame,r.left,r.top,r.right,r.bottom,rad,rad);
+    }
     if(p && p!=HGDI_ERROR) SelectObject(frame,p);
     if(b && b!=HGDI_ERROR) SelectObject(frame,b);
-    DeleteObject(pen); DeleteObject(brush);
 }
 void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) {
     if (!frame||n==0||n>1024||w<1||h<1) return;
     WCHAR buf[1024];
     int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(LPCCH)utf8,(int)n,buf,1024);
     if (!len) return;
-    HFONT font=CreateFontW(-sb_px(px,dpi),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
-                          CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    if(!font) return;
+    int transient=0;HFONT font=get_font(sb_px(px,dpi),weight,&transient);
+    if(!font)return;
     HGDIOBJ old=SelectObject(frame,font);
-    if(!old || old==HGDI_ERROR) { DeleteObject(font); return; }
+    if(!old||old==HGDI_ERROR){if(transient)DeleteObject(font);return;}
     SetTextColor(frame,color); SetBkMode(frame,TRANSPARENT);
     RECT r=physical_rect(x,y,w,h);
     DrawTextW(frame,buf,len,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-    SelectObject(frame,old); DeleteObject(font);
+    SelectObject(frame,old); if(transient)DeleteObject(font);
 }
 void sb_present(void) {
     HDC dc=GetDC(win);
@@ -246,7 +291,17 @@ void sb_present(void) {
             LARGE_INTEGER end;
             if(QueryPerformanceCounter(&end)&&end.QuadPart>=qa_start.QuadPart) {
                 double micros=(double)(end.QuadPart-qa_start.QuadPart)*1000000.0/(double)qa_freq.QuadPart;
-                if(micros<=UINT32_MAX) qa_note("draw_us",(unsigned)micros);
+                if(micros<=UINT32_MAX) {
+                    qa_note("draw_us",(unsigned)micros);
+                    if(interval==16) {
+                        qa_note("active_draw_us",(unsigned)micros);
+                        if(qa_last_active_present.QuadPart&&end.QuadPart>=qa_last_active_present.QuadPart) {
+                            double gap=(double)(end.QuadPart-qa_last_active_present.QuadPart)*1000000.0/(double)qa_freq.QuadPart;
+                            if(gap<=UINT32_MAX)qa_note("active_gap_us",(unsigned)gap);
+                        }
+                        qa_last_active_present=end;
+                    }
+                }
             }
         }
     }

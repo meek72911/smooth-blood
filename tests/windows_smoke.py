@@ -140,6 +140,46 @@ def wait_for(fn, seconds=20):
     raise TimeoutError('expected native state did not appear')
 
 
+def measures(text, name):
+    return [int(v)/1000 for v in re.findall(r'^SB_QA '+re.escape(name)+r' (\d+)$',text,re.M)]
+
+
+def timing_summary(xs):
+    a=sorted(xs);assert a,'no native timing samples'
+    return {'n':len(a),'p50':statistics.median(a),'p95':a[math.ceil(len(a)*.95)-1],'max':a[-1]}
+
+
+def native_resources(u,pid):
+    k=C.WinDLL('kernel32',use_last_error=True)
+    k.OpenProcess.argtypes=[T.DWORD,T.BOOL,T.DWORD];k.OpenProcess.restype=T.HANDLE
+    k.CloseHandle.argtypes=[T.HANDLE]
+    u.GetGuiResources.argtypes=[T.HANDLE,T.DWORD];u.GetGuiResources.restype=T.DWORD
+    process=k.OpenProcess(0x400,False,pid);assert process,'cannot sample native object counts'
+    try:
+        gdi=u.GetGuiResources(process,0);user=u.GetGuiResources(process,1)
+        assert gdi>0 and user>0,'native object counts unavailable'
+        return {'gdi_objects':gdi,'user_objects':user}
+    finally:k.CloseHandle(process)
+
+
+def monitors(u):
+    found=[];cb_type=C.WINFUNCTYPE(T.BOOL,C.c_void_p,T.HDC,C.POINTER(T.RECT),T.LPARAM)
+    class MI(C.Structure):
+        _fields_=[('cbSize',T.DWORD),('rcMonitor',T.RECT),('rcWork',T.RECT),('dwFlags',T.DWORD)]
+    u.GetMonitorInfoW.argtypes=[C.c_void_p,C.POINTER(MI)]
+    @cb_type
+    def cb(h,dc,r,param):
+        info=MI();info.cbSize=C.sizeof(info)
+        if u.GetMonitorInfoW(h,C.byref(info)):
+            w=info.rcWork;found.append((h,(w.left,w.top,w.right,w.bottom)))
+        return True
+    u.EnumDisplayMonitors.argtypes=[T.HDC,C.POINTER(T.RECT),cb_type,T.LPARAM]
+    assert u.EnumDisplayMonitors(None,None,cb,0)
+    u.MonitorFromWindow.argtypes=[T.HWND,T.DWORD];u.MonitorFromWindow.restype=C.c_void_p
+    u.SetWindowPos.argtypes=[T.HWND,T.HWND,C.c_int,C.c_int,C.c_int,C.c_int,T.UINT]
+    return found
+
+
 def main(exe,out):
     require_ci()
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
@@ -183,9 +223,59 @@ def main(exe,out):
             assert app.wait(10)==0,'native close failed'
             after=u.FindWindowW('Shell_TrayWnd',None);report['native_taskbar_visible_after']=bool(after and u.IsWindowVisible(after))
             assert report['native_taskbar_visible_after']==taskbar_before,'taskbar visibility changed'
-            samples=sorted(int(v)/1000 for v in re.findall(r'^SB_QA draw_us (\d+)$',lines(),re.M));assert samples
-            report['draw_cpu_wall_ms']={'n':len(samples),'p50':statistics.median(samples),'p95':samples[math.ceil(len(samples)*.95)-1],'max':samples[-1]}
-            report['status']='PASS'
+            report['draw_cpu_wall_ms']=timing_summary(measures(lines(),'draw_us'))
+        # A separate run benchmarks actual native motion even when the CI machine
+        # requests reduced motion. Override is confined to the synthetic fixture
+        # process's preview; ordinary users and the OS preference are untouched.
+        report['taskbar_after_first_test_unchanged']=report['native_taskbar_visible_after']==taskbar_before
+        logpath=out/'motion-diagnostics.log'
+        with logpath.open('wb') as log:
+            app=subprocess.Popen([str(Path(exe).resolve())],stdout=log,stderr=log,env=dict(env,SB_QA_FORCE_ANIMATION='1'))
+            h=wait_for(lambda:owned(u,app.pid,'SmoothBloodPreview'))
+            wait_for(lambda:'SB_QA windows 1' in lines() and 'SB_QA force_animation 1' in lines() and 'SB_QA draw_us ' in lines())
+            _,_,w,height=rect(u,h);dpi=u.GetDpiForWindow(h)
+            def transition(opening):
+                assert owner(u,h)==app.pid
+                if opening:
+                    wait_for(lambda:rect(u,h)[3]==height,5)
+                    lw=w*96//dpi;lh=height*96//dpi
+                    pad=max(6,min(16,lw//60));bar=max(1,min(60,lh-2*pad));available=max(5,lw-pad*6)
+                    center=(2*pad+available*18//100+(available*42//100)//2)*dpi//96
+                    hover_at(center,(max(0,lh-bar-pad)+bar//2)*dpi//96)
+                    wait_for(lambda:rect(u,h)[3]>height*2,5)
+                else:
+                    assert u.PostMessageW(h,0x2a3,0,0)
+                    wait_for(lambda:rect(u,h)[3]==height,5)
+                # Ensure each spring has time to settle. Timers, rendering,
+                # resize and DWM updates are actual main-thread Win32 events.
+                time.sleep(.40)
+            for _ in range(2):transition(True);transition(False)
+            warmup=lines();resources_before=native_resources(u,app.pid);start=time.monotonic()
+            for _ in range(16):transition(True);transition(False)
+            measured=lines()[len(warmup):];active=measures(measured,'active_draw_us');gaps=measures(measured,'active_gap_us')
+            assert len(active)>=300,('insufficient real active frame samples',len(active))
+            assert len(gaps)>=250,('insufficient active draw cadence samples',len(gaps))
+            m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 synthetic hover/leave transitions; actual timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
+            m['cpu_draw_p95_target_met']=m['active_draw_cpu_wall_ms']['p95']<=16.7
+            resources_after=native_resources(u,app.pid);m['native_objects_before']=resources_before;m['native_objects_after']=resources_after
+            assert resources_after==resources_before,('native object count changed after settled warm cycles',resources_before,resources_after)
+            # Verify cold/warm allocation reuse: a fixed monitor/DPI should reuse
+            # the reserved surface and common fonts after two warmup cycles.
+            assert m['backbuffer_allocations_during_measured_cycles']==0,'backbuffer unexpectedly reallocated during sustained motion'
+            assert m['font_allocations_during_measured_cycles']==0,'font allocation cache not warm'
+            transition(True);report['motion_screenshot']=snapshot('motion.png');transition(False)
+            display=monitors(u);report['enumerated_monitor_count']=len(display)
+            current=u.MonitorFromWindow(h,2)
+            if len(display)>1:
+                alternative=next((x for x in display if x[0]!=current),None);assert alternative
+                monitor,work=alternative
+                assert u.SetWindowPos(h,None,work[0]+10,work[1]+10,0,0,0x15)
+                wait_for(lambda:u.MonitorFromWindow(h,2)==monitor,5)
+                report['second_monitor_move']={'status':'PASS','dpi':u.GetDpiForWindow(h),'synthetic_owned_window_move':True}
+            else:report['second_monitor_move']={'status':'SKIP','reason':'CI enumerated one display; nine-scale coordinate regression remains separate'}
+            assert u.PostMessageW(h,0x10,0,0);assert app.wait(10)==0
+            after=u.FindWindowW('Shell_TrayWnd',None);report['native_taskbar_visible_after_motion']=bool(after and u.IsWindowVisible(after));assert report['native_taskbar_visible_after_motion']==taskbar_before
+            report['status']='PASS' 
     except Exception as e:
         report['error']=f'{type(e).__name__}: {e}';raise
     finally:
