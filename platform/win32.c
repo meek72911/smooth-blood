@@ -141,14 +141,25 @@ static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM p, LPARAM l) {
         }
         case WM_DISPLAYCHANGE: case WM_SETTINGCHANGE:
             geometry_pending=1; shape_count=0; kind=5; return 0;
+        // The sustained CI workload alone uses explicit synthetic events.
+        // Its moving preview can receive OS-generated physical cursor moves
+        // even when no test action occurs; ignore only in that QA mode.
+        // Normal native WM_MOUSEMOVE / WM_MOUSELEAVE behavior is unchanged.
+        case WM_APP+41:
+            if(!qa_fixture_pid||!qa_force_animation) break;
+            mx=dip(GET_X_LPARAM(l));my=dip(GET_Y_LPARAM(l));kind=2;qa_note("qa_hover",1);return 0;
+        case WM_APP+42:
+            if(!qa_fixture_pid||!qa_force_animation) break;
+            mx=my=-1;kind=2;qa_note("qa_leave",1);return 0;
         case WM_MOUSEMOVE: {
+            if(qa_fixture_pid&&qa_force_animation) {qa_note("mouse_move_ignored",1);return 0;}
             mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l));
             qa_note("mouse_move",1);
             TRACKMOUSEEVENT t = {sizeof(t),TME_LEAVE,h,0};
             if(!qa_fixture_pid) TrackMouseEvent(&t); // isolated QA sends explicit leave; normal tracking unchanged
             kind = 2; return 0;
         }
-        case WM_MOUSELEAVE: mx = my = -1; kind = 2; qa_note("mouse_leave",1); return 0;
+        case WM_MOUSELEAVE: if(qa_fixture_pid&&qa_force_animation)return 0; mx = my = -1; kind = 2; qa_note("mouse_leave",1); return 0;
         case WM_LBUTTONDOWN: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 6; return 0;
         case WM_KILLFOCUS: focus_lost = 1; kind = 7; return 0;
         case WM_LBUTTONUP: mx = dip(GET_X_LPARAM(l)); my = dip(GET_Y_LPARAM(l)); kind = 3; return 0;

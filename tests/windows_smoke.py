@@ -183,7 +183,7 @@ def monitors(u):
 def main(exe,out):
     require_ci()
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
-    u=api();app=fix=None;h=None;logpath=out/'diagnostics.log'
+    u=api();app=fix=None;h=None;motion_mode=False;logpath=out/'diagnostics.log'
     report={'status':'FAIL','limitations':['Synthetic window input; no physical mouse interaction','Owned GDI surface only; actual DWM composition not captured','draw_us is begin-render-to-BitBlt CPU wall time, not display FPS or GPU timings','One monitor/DPI on CI; physical multi-monitor/hardware performance unverified']}
     def lines():return logpath.read_text(errors='replace') if logpath.exists() else ''
     def snapshot(name):
@@ -192,7 +192,7 @@ def main(exe,out):
         return json.loads(r.stdout)
     def hover_at(x,y):
         assert owner(u,h)==app.pid
-        assert u.PostMessageW(h,0x200,0,(int(y)<<16)|int(x))
+        assert u.PostMessageW(h,0x8000+41 if motion_mode else 0x200,0,(int(y)<<16)|int(x))
     taskbar=u.FindWindowW('Shell_TrayWnd',None)
     taskbar_before=bool(taskbar and u.IsWindowVisible(taskbar));report['native_taskbar_visible_before']=taskbar_before
     try:
@@ -216,7 +216,7 @@ def main(exe,out):
             wait_for(lambda:rect(u,h)[3]>height*2,10)
             time.sleep(.3)
             report['expanded_window_size']=list(rect(u,h)[2:]);report['expanded_screenshot']=snapshot('expanded.png')
-            assert u.PostMessageW(h,0x2a3,0,0)  # explicit leave in isolated QA
+            assert u.PostMessageW(h,0x8000+42 if motion_mode else 0x2a3,0,0)  # explicit leave in isolated QA
             wait_for(lambda:rect(u,h)[3]==height and 'SB_QA thumbnail_end 1' in lines(),10)
             report['native_dwm_register_move_unregister']=True
             assert u.PostMessageW(h,0x10,0,0)
@@ -228,7 +228,7 @@ def main(exe,out):
         # requests reduced motion. Override is confined to the synthetic fixture
         # process's preview; ordinary users and the OS preference are untouched.
         report['taskbar_after_first_test_unchanged']=report['native_taskbar_visible_after']==taskbar_before
-        logpath=out/'motion-diagnostics.log'
+        motion_mode=True;logpath=out/'motion-diagnostics.log'
         with logpath.open('wb') as log:
             app=subprocess.Popen([str(Path(exe).resolve())],stdout=log,stderr=log,env=dict(env,SB_QA_FORCE_ANIMATION='1'))
             h=wait_for(lambda:owned(u,app.pid,'SmoothBloodPreview'))
@@ -244,7 +244,7 @@ def main(exe,out):
                     hover_at(center,(max(0,lh-bar-pad)+bar//2)*dpi//96)
                     wait_for(lambda:rect(u,h)[3]>height*2,5)
                 else:
-                    assert u.PostMessageW(h,0x2a3,0,0)
+                    assert u.PostMessageW(h,0x8000+42 if motion_mode else 0x2a3,0,0)
                     wait_for(lambda:rect(u,h)[3]==height,5)
                 # Ensure each spring has time to settle. Timers, rendering,
                 # resize and DWM updates are actual main-thread Win32 events.
@@ -255,7 +255,7 @@ def main(exe,out):
             measured=lines()[len(warmup):];active=measures(measured,'active_draw_us');gaps=measures(measured,'active_gap_us')
             assert len(active)>=300,('insufficient real active frame samples',len(active))
             assert len(gaps)>=250,('insufficient active draw cadence samples',len(gaps))
-            m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 synthetic hover/leave transitions; actual timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
+            m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 explicit fixture-scoped hover/leave transitions through the same Blood input, ignoring unrelated physical cursor moves; actual Win32 timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
             m['cpu_draw_p95_target_met']=m['active_draw_cpu_wall_ms']['p95']<=16.7
             resources_after=native_resources(u,app.pid);m['native_objects_before']=resources_before;m['native_objects_after']=resources_after
             assert resources_after==resources_before,('native object count changed after settled warm cycles',resources_before,resources_after)
@@ -282,7 +282,7 @@ def main(exe,out):
         events=re.findall(r'^SB_QA ([a-z_]+) ([0-9]+)$',lines(),re.M)
         from collections import Counter
         report['qa_event_counts']=dict(Counter(k for k,v in events))
-        report['qa_geometry_input_trace']=[dict(event=k,value=int(v)) for k,v in events if k in ('mouse_move','mouse_leave','external_move','external_size','requested_height_px','client_height_px','timer_interval')][-180:]
+        report['qa_geometry_input_trace']=[dict(event=k,value=int(v)) for k,v in events if k in ('mouse_move','mouse_leave','qa_hover','qa_leave','mouse_move_ignored','external_move','external_size','requested_height_px','client_height_px','timer_interval')][-180:]
         report['qa_recent_dispatch']=[int(v) for k,v in events if k=='dispatch_kind'][-60:]
         if h and app and owner(u,h)==app.pid:report['failure_window_size']=list(rect(u,h)[2:])
         raise
