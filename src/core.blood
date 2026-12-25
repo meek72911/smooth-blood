@@ -39,30 +39,42 @@ pub struct Layout {
     pub rows: i32
 }
 
+/// A compact, content-sized dock centered on its parent work area. The app
+/// group grows only with visible windows, with a stable slot per icon. Overflow
+/// remains reachable from the Windows list. Logical coordinates are DPI-independent.
 pub fn layout(width: i32, height: i32, count: u64) -> Layout {
     let w = std.num.max(width, 1)
     let h = std.num.max(height, 1)
-    let pad = std.num.clamp(w / 60, 6, 16)
-    let bar = std.num.clamp(h - 2 * pad, 1, 60)
+    if w < 260 {
+        let empty = rect(0,0,0,0)
+        return Layout { status: empty, apps: empty, icons: 0, pill: empty, motion: empty, close: rect(0,0,w,h), panel: empty, rows: 0 }
+    }
+    let pad = std.num.clamp(w / 96, 6, 10)
+    let gap = if w < 480 { 6 } else if w < 720 { 8 } else { 10 }
+    let bar = std.num.clamp(h - 2 * pad, 1, 68)
     let y = std.num.max(h - bar - pad, 0)
-    let avail = std.num.max(w - pad * 6, 5)
-    let status = avail * 18 / 100
-    let apps = avail * 42 / 100
-    let pill = avail * 21 / 100
-    let motion = avail * 12 / 100
-    let close = avail - status - apps - pill - motion
-    let icons = std.num.min(std.num.min(count,8).to_i32(),apps / 42)
+    let status = if w < 480 { 66 } else if w < 720 { 92 } else { 112 }
+    let pill = if w < 480 { 72 } else if w < 720 { 116 } else { 148 }
+    let motion = if w < 480 { 46 } else if w < 720 { 64 } else { 76 }
+    let close = if w < 480 { 38 } else if w < 720 { 44 } else { 44 }
+    let slot = if w < 480 { 50 } else if w < 720 { 56 } else { 62 }
+    let avail = std.num.max(w - 2 * pad - 4 * gap - status - pill - motion - close, 0)
+    let icons = std.num.min(std.num.min(count,8).to_i32(),std.num.max(avail-12,0)/slot)
+    let apps = if icons > 0 { icons * slot + 12 } else { std.num.min(76,avail) }
+    let total = status + apps + pill + motion + close + gap * 4
+    let x = std.num.max((w-total)/2,0)
     let top_h = std.num.max(y - 2 * pad, 0)
+    let panel_w = std.num.min(w-2*pad,680)
     let capacity = if top_h < 108 { 0 } else { 2 * (1 + (top_h - 108) / 68) }
     let rows = std.num.min(std.num.min(count, 8).to_i32(), capacity)
     Layout {
-        status: rect(pad, y, status, bar),
-        apps: rect(pad * 2 + status, y, apps, bar),
+        status: rect(x,y,status,bar),
+        apps: rect(x+status+gap,y,apps,bar),
         icons,
-        pill: rect(pad * 3 + status + apps, y, pill, bar),
-        motion: rect(pad * 4 + status + apps + pill, y, motion, bar),
-        close: rect(pad * 5 + status + apps + pill + motion, y, close, bar),
-        panel: rect(pad, pad, w - 2 * pad, top_h),
+        pill: rect(x+status+apps+gap*2,y,pill,bar),
+        motion: rect(x+status+apps+pill+gap*3,y,motion,bar),
+        close: rect(x+status+apps+pill+motion+gap*4,y,close,bar),
+        panel: rect((w-panel_w)/2,pad,panel_w,top_h),
         rows
     }
 }

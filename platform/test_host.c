@@ -27,7 +27,7 @@ void sb_close(void){
 }
 int sb_wait(int32_t *e,size_t n){
     need(n>=5&&opened,"event capacity/open");
-    const int pill=640,motion=810,app0=232,app1=322;
+    const int pill=606,motion=728,app0=299,app1=361;
     e[0]=1;e[1]=e[2]=0;e[3]=960;e[4]=height;
     switch(stage++){
         case 0: e[0]=2;e[1]=app0;e[2]=40;break;
@@ -50,8 +50,8 @@ int sb_wait(int32_t *e,size_t n){
         case 17: need(height>400,"window list expanded");e[0]=6;e[1]=520;e[2]=91;break;
         case 18: clock_ms+=1100;break;
         case 19: e[0]=3;e[1]=520;e[2]=91;break;
-        case 20: need(switches==1,"snapshot refresh canceled stale click");e[0]=6;e[1]=100;e[2]=91;expected_row=0;break;
-        case 21: e[0]=3;e[1]=100;e[2]=91;break;
+        case 20: need(switches==1,"snapshot refresh canceled stale click");e[0]=6;e[1]=200;e[2]=91;expected_row=0;break;
+        case 21: e[0]=3;e[1]=200;e[2]=91;break;
         case 22: e[0]=6;e[1]=motion;e[2]=height-35;break;
         case 23: e[0]=3;e[1]=motion;e[2]=height-35;break;
         case 24: e[0]=6;e[1]=pill;e[2]=height-35;break;
@@ -76,11 +76,12 @@ void sb_rate(int active){if(active)active_rate=1;}
 void sb_resize(int h){need(h>=92&&h<=448,"height bounded");height=h;if(h>400)saw_expand=1;if(saw_expand&&h==92)saw_collapse=1;}
 int sb_begin(int32_t *o,size_t n,uint32_t color){(void)color;need(n>=2,"dimensions");if(deny_begin&&!begin_failed&&stage==3){begin_failed=1;return 0;}o[0]=960;o[1]=height;return 1;}
 void sb_round(int x,int y,int w,int h,int radius,uint32_t fill,uint32_t edge){(void)radius;(void)fill;(void)edge;need(x>=0&&y>=0&&w>0&&h>0&&x+w<=960&&y+h<=height,"paint within client");}
+void sb_surface(int x,int y,int w,int h,int radius,uint32_t top,uint32_t bottom,uint32_t edge){(void)bottom;sb_round(x,y,w,h,radius,top,edge);}
 void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *s,size_t n){
     (void)x;(void)y;(void)w;(void)h;(void)px;(void)weight;(void)color;need(n>0&&n<1024,"bounded text");
     if(n==4&&!memcmp(s,"Calm",4))saw_calm=1;
     if(n==12&&!memcmp(s,"OPEN WINDOWS",12))drew_windows=1;
-    if(n==20&&!memcmp(s,"WINDOWS DENIED FOCUS",20))drew_failure=1;
+    if(n==12&&!memcmp(s,"Focus denied",12))drew_failure=1;
     if(n==19&&!memcmp(s,"Preview unavailable",19))drew_unavailable=1;
 }
 void sb_present(void){paints++;}

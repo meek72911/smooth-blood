@@ -90,3 +90,31 @@ test "partially expanded panels never expose clipped hit areas" {
         }
     }
 }
+
+
+test "dock content width grows with apps but stays centered" {
+    let one = layout(960,92,1)
+    let four = layout(960,92,4)
+    assert one.apps.w == 74 && four.apps.w == 260
+    assert one.status.x > four.status.x
+    assert abs((one.status.x+one.close.x+one.close.w-960).to_f64()) <= 1.0
+    assert abs((four.status.x+four.close.x+four.close.w-960).to_f64()) <= 1.0
+    for w in [320i32,390,480,720,960,1440] {
+        for count in 0..9 {
+            let l=layout(w,92,count)
+            assert l.status.x >= 0 && l.close.x+l.close.w <= w
+            assert l.status.x+l.status.w <= l.apps.x && l.apps.x+l.apps.w <= l.pill.x
+            assert l.pill.x+l.pill.w <= l.motion.x && l.motion.x+l.motion.w <= l.close.x
+            assert l.icons.to_u64() <= count
+            if count>0 { assert l.icons>0 }
+        }
+    }
+}
+
+test "reference hover rises from 28 to 54 without changing hit slot" {
+    let l=layout(960,92,4)
+    let s=app_slot(l,0)
+    assert icon_rect(s,0.0).w==28
+    assert icon_rect(s,1.0).w==54
+    assert hit(l,s.x+s.w/2,s.y+s.h/2)==.App(0)
+}

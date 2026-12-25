@@ -39,7 +39,7 @@ def rect(u,h):
     return r.left,r.top,r.right-r.left,r.bottom-r.top
 
 
-def owned(u,pid,classname):
+def owned_windows(u,pid,classname):
     found=[];cb_type=C.WINFUNCTYPE(T.BOOL,T.HWND,T.LPARAM)
     @cb_type
     def cb(h,_):
@@ -48,17 +48,30 @@ def owned(u,pid,classname):
             if buf.value.casefold()==classname.casefold():found.append(h)
         return True
     u.EnumWindows.argtypes=[cb_type,T.LPARAM];u.EnumWindows(cb,0)
+    return found
+
+
+def owned(u,pid,classname):
+    found=owned_windows(u,pid,classname)
     return found[0] if len(found)==1 else None
 
 
-def fixture():
-    require_ci()
+def fixture(count=1):
+    require_ci();assert 1<=count<=4
     u=api();k=C.WinDLL('kernel32',use_last_error=True)
     k.GetModuleHandleW.argtypes=[T.LPCWSTR];k.GetModuleHandleW.restype=T.HMODULE
     u.CreateWindowExW.argtypes=[T.DWORD,T.LPCWSTR,T.LPCWSTR,T.DWORD,C.c_int,C.c_int,C.c_int,C.c_int,T.HWND,T.HMENU,T.HINSTANCE,C.c_void_p]
     u.CreateWindowExW.restype=T.HWND
-    h=u.CreateWindowExW(0,'STATIC','Smooth QA synthetic fixture',0x10CF0000,60,60,480,320,None,None,k.GetModuleHandleW(None),None)
-    assert h and u.IsWindowVisible(h),'synthetic fixture unavailable'
+    u.LoadIconW.argtypes=[T.HINSTANCE,C.c_void_p];u.LoadIconW.restype=T.HICON
+    u.SendMessageW.argtypes=[T.HWND,T.UINT,T.WPARAM,T.LPARAM];u.SendMessageW.restype=C.c_ssize_t
+    titles=['Smooth QA synthetic fixture','Browser study','Terminal study','File study']
+    # Stock icons belong only to isolated synthetic QA windows; never bundle artwork.
+    for i in range(count):
+        h=u.CreateWindowExW(0,'STATIC',titles[i],0x10CF0000,60+i*45,60+i*35,480,320,None,None,k.GetModuleHandleW(None),None)
+        assert h and u.IsWindowVisible(h),'synthetic fixture unavailable'
+        stock=u.LoadIconW(None,C.c_void_p([32512,32516,32514,32515][i]))
+        if stock:
+            u.SendMessageW(h,0x80,1,stock);u.SendMessageW(h,0x80,0,stock)
     print('ready',flush=True)
     u.GetMessageW.argtypes=[C.POINTER(T.MSG),T.HWND,T.UINT,T.UINT]
     u.TranslateMessage.argtypes=[C.POINTER(T.MSG)]
@@ -140,6 +153,23 @@ def wait_for(fn, seconds=20):
     raise TimeoutError('expected native state did not appear')
 
 
+def first_icon_center(width_px,height_px,dpi,count=1):
+    # Explicit expected content-sized dock geometry across viewport sizes. This
+    # independent model drives native input into the authored Blood hit target.
+    lw=width_px*96//dpi;lh=height_px*96//dpi
+    pad=max(6,min(10,lw//96));bar=max(1,min(68,lh-2*pad))
+    if lw<480:status,pill,motion,close,slot,gap=66,72,46,38,50,6
+    elif lw<720:status,pill,motion,close,slot,gap=92,116,64,44,56,8
+    else:status,pill,motion,close,slot,gap=112,148,76,44,62,10
+    available=max(lw-2*pad-4*gap-status-pill-motion-close,0)
+    icons=min(count,8,max(available-12,0)//slot);assert icons>=1
+    apps=slot*icons+12;total=status+apps+pill+motion+close+4*gap
+    assert total<=lw and slot>=46
+    x=(lw-total)//2+status+gap+6+slot//2
+    y=max(0,lh-bar-pad)+bar//2
+    return x*dpi//96,y*dpi//96
+
+
 def measures(text, name):
     return [int(v)/1000 for v in re.findall(r'^SB_QA '+re.escape(name)+r' (\d+)$',text,re.M)]
 
@@ -208,10 +238,7 @@ def main(exe,out):
             report['collapsed_screenshot']=snapshot('collapsed.png')
             # Mirror the core layout at the actual logical client size. There is
             # exactly one synthetic eligible window, so its slot spans the app tile.
-            lw=w*96//dpi;lh=height*96//dpi
-            pad=max(6,min(16,lw//60));bar=max(1,min(60,lh-2*pad));available=max(5,lw-pad*6)
-            center=(2*pad+available*18//100+(available*42//100)//2)*dpi//96
-            hover_at(center,(max(0,lh-bar-pad)+bar//2)*dpi//96)
+            hover_at(*first_icon_center(w,height,dpi))
             wait_for(lambda:'SB_QA thumbnail_open 1' in lines() and 'SB_QA thumbnail_move 1' in lines(),10)
             wait_for(lambda:rect(u,h)[3]>height*2,10)
             time.sleep(.3)
@@ -238,10 +265,7 @@ def main(exe,out):
                 assert owner(u,h)==app.pid
                 if opening:
                     wait_for(lambda:rect(u,h)[3]==height,5)
-                    lw=w*96//dpi;lh=height*96//dpi
-                    pad=max(6,min(16,lw//60));bar=max(1,min(60,lh-2*pad));available=max(5,lw-pad*6)
-                    center=(2*pad+available*18//100+(available*42//100)//2)*dpi//96
-                    hover_at(center,(max(0,lh-bar-pad)+bar//2)*dpi//96)
+                    hover_at(*first_icon_center(w,height,dpi))
                     wait_for(lambda:rect(u,h)[3]>height*2,5)
                 else:
                     assert u.PostMessageW(h,0x8000+42 if motion_mode else 0x2a3,0,0)
@@ -255,7 +279,7 @@ def main(exe,out):
             measured=lines()[len(warmup):];active=measures(measured,'active_draw_us');gaps=measures(measured,'active_gap_us')
             assert len(active)>=300,('insufficient real active frame samples',len(active))
             assert len(gaps)>=250,('insufficient active draw cadence samples',len(gaps))
-            m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 explicit fixture-scoped hover/leave transitions through the same Blood input, ignoring unrelated physical cursor moves; actual Win32 timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
+            m=report['motion_benchmark']={'warmup_cycles':2,'measured_cycles':16,'elapsed_seconds':round(time.monotonic()-start,3),'active_draw_cpu_wall_ms':timing_summary(active),'active_cpu_draw_completion_gap_ms':timing_summary(gaps),'all_warm_draw_cpu_wall_ms':timing_summary(measures(measured,'draw_us')),'backbuffer_allocations_during_measured_cycles':measured.count('SB_QA backbuffer_alloc 1'),'font_allocations_during_measured_cycles':measured.count('SB_QA font_alloc 1'),'target_p95_cpu_draw_ms':16.7,'display_gpu_fps_proven':False,'scope':'QA-only animation override; 32 synthetic hover/leave transitions; actual timers and drawing; CPU timings only; diagnostics logging included in scheduling gaps'}
             m['cpu_draw_p95_target_met']=m['active_draw_cpu_wall_ms']['p95']<=16.7
             resources_after=native_resources(u,app.pid);m['native_objects_before']=resources_before;m['native_objects_after']=resources_after
             assert resources_after==resources_before,('native object count changed after settled warm cycles',resources_before,resources_after)
@@ -275,7 +299,25 @@ def main(exe,out):
             else:report['second_monitor_move']={'status':'SKIP','reason':'CI enumerated one display; nine-scale coordinate regression remains separate'}
             assert u.PostMessageW(h,0x10,0,0);assert app.wait(10)==0
             after=u.FindWindowW('Shell_TrayWnd',None);report['native_taskbar_visible_after_motion']=bool(after and u.IsWindowVisible(after));assert report['native_taskbar_visible_after_motion']==taskbar_before
-            report['status']='PASS' 
+        # Same one-window performance workload above; separate real native four-window visuals.
+        stop(fix);fix=subprocess.Popen([sys.executable,__file__,'--fixture','4'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        wait_for(lambda:len(owned_windows(u,fix.pid,'Static'))==4)
+        motion_mode=False;logpath=out/'multi-diagnostics.log'
+        with logpath.open('wb') as log:
+            app=subprocess.Popen([str(Path(exe).resolve())],stdout=log,stderr=log,env=dict(os.environ,SB_QA_FIXTURE_PID=str(fix.pid)))
+            h=wait_for(lambda:owned(u,app.pid,'SmoothBloodPreview'))
+            wait_for(lambda:'SB_QA windows 4' in lines() and 'SB_QA draw_us ' in lines())
+            _,_,w,height=rect(u,h);dpi=u.GetDpiForWindow(h)
+            report['multi_app_visual']={'synthetic_window_count':4,'dpi':dpi,'collapsed':snapshot('multi-collapsed.png')}
+            hover_at(*first_icon_center(w,height,dpi,4))
+            wait_for(lambda:'SB_QA thumbnail_open 1' in lines() and 'SB_QA thumbnail_move 1' in lines(),10)
+            wait_for(lambda:rect(u,h)[3]>height*2,10);time.sleep(.4)
+            report['multi_app_visual']['expanded']=snapshot('multi-expanded.png')
+            assert u.PostMessageW(h,0x8000+42 if motion_mode else 0x2a3,0,0)
+            wait_for(lambda:rect(u,h)[3]==height and 'SB_QA thumbnail_end 1' in lines(),10)
+            assert u.PostMessageW(h,0x10,0,0);assert app.wait(10)==0
+            after=u.FindWindowW('Shell_TrayWnd',None);assert bool(after and u.IsWindowVisible(after))==taskbar_before
+        report['status']='PASS'
     except Exception as e:
         report['error']=f'{type(e).__name__}: {e}'
         # Only numeric counters, no window titles, paths, or full process logs.
@@ -292,7 +334,7 @@ def main(exe,out):
 
 if __name__=='__main__':
     require_ci()
-    if sys.argv[1:2]==['--fixture']:fixture()
+    if sys.argv[1:2]==['--fixture']:fixture(int(sys.argv[2]) if len(sys.argv)>2 else 1)
     elif sys.argv[1:2]==['--capture']:capture(int(sys.argv[2]),int(sys.argv[3]),sys.argv[4])
     else:
         p=argparse.ArgumentParser();p.add_argument('--exe',required=True);p.add_argument('--out',required=True)

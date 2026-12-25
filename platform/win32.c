@@ -283,6 +283,27 @@ void sb_round(int x,int y,int w,int h,int radius,uint32_t fill,uint32_t line) {
     if(p && p!=HGDI_ERROR) SelectObject(frame,p);
     if(b && b!=HGDI_ERROR) SelectObject(frame,b);
 }
+// Subtle native gradient material: opaque GDI styling, not compositor acrylic.
+static TRIVERTEX gradient_vertex(LONG x,LONG y,uint32_t c) {
+    TRIVERTEX v={x,y,(COLOR16)((c&255)<<8),(COLOR16)(((c>>8)&255)<<8),(COLOR16)(((c>>16)&255)<<8),0};return v;
+}
+void sb_surface(int x,int y,int w,int h,int radius,uint32_t top,uint32_t bottom,uint32_t edge) {
+    if(!frame||w<1||h<1)return;
+    RECT r=physical_rect(x,y,w,h);int rad=px(radius);
+    HRGN region=CreateRoundRectRgn(r.left,r.top,r.right,r.bottom,rad,rad);
+    int saved=region?SaveDC(frame):0;BOOL painted=FALSE;
+    if(saved&&ExtSelectClipRgn(frame,region,RGN_AND)!=ERROR) {
+        TRIVERTEX verts[]={gradient_vertex(r.left,r.top,top),gradient_vertex(r.right,r.bottom,bottom)};
+        GRADIENT_RECT gradient={0,1};painted=GradientFill(frame,verts,2,&gradient,1,GRADIENT_FILL_RECT_V);
+    }
+    if(saved)RestoreDC(frame,saved);if(region)DeleteObject(region);
+    if(!painted){sb_round(x,y,w,h,radius,top,edge);return;}
+    HGDIOBJ brush=SelectObject(frame,GetStockObject(NULL_BRUSH)),pen=SelectObject(frame,GetStockObject(DC_PEN));
+    if(brush&&brush!=HGDI_ERROR&&pen&&pen!=HGDI_ERROR&&SetDCPenColor(frame,edge)!=CLR_INVALID)
+        RoundRect(frame,r.left,r.top,r.right,r.bottom,rad,rad);
+    if(pen&&pen!=HGDI_ERROR)SelectObject(frame,pen);
+    if(brush&&brush!=HGDI_ERROR)SelectObject(frame,brush);
+}
 void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) {
     if (!frame||n==0||n>1024||w<1||h<1) return;
     WCHAR buf[1024];
@@ -334,8 +355,13 @@ static BOOL CALLBACK collect(HWND h,LPARAM unused) {
     int len=GetWindowTextW(h,titles[count],256);
     if(!tid||!pid||len<=0) return TRUE;
     pids[count]=pid; tids[count]=tid; title_lens[count]=len;
-    HICON ico = (HICON)GetClassLongPtrW(h,GCLP_HICONSM);
+    // Prefer actual per-window icon (large where available), but never block
+    // the shell indefinitely on a hung source process. Class/default fallback.
+    DWORD_PTR icon_reply=0;
+    HICON ico=NULL;
+    if(SendMessageTimeoutW(h,WM_GETICON,ICON_BIG,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,12,&icon_reply))ico=(HICON)icon_reply;
     if(!ico) ico=(HICON)GetClassLongPtrW(h,GCLP_HICON);
+    if(!ico) ico=(HICON)GetClassLongPtrW(h,GCLP_HICONSM);
     if(!ico) ico=LoadIconW(NULL,IDI_APPLICATION);
     icons[count]=ico?CopyIcon(ico):NULL;
     windows[count++]=h;
