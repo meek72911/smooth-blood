@@ -118,3 +118,15 @@ test "reference hover rises from 28 to 54 without changing hit slot" {
     assert icon_rect(s,1.0).w==54
     assert hit(l,s.x+s.w/2,s.y+s.h/2)==.App(0)
 }
+
+test "shared controls preserve no-op internal divider hit areas" {
+    for w in [320i32,390,480,720,960,1440] {
+        let l=layout(w,92,4)
+        let y=l.pill.y+l.pill.h/2
+        for x in l.pill.x+l.pill.w..l.motion.x { assert hit(l,x,y)==.Nothing }
+        for x in l.motion.x+l.motion.w..l.close.x { assert hit(l,x,y)==.Nothing }
+        let s=State {}
+        let q=activate(s,hit(l,l.motion.x-1,y))
+        assert !q.quit && !q.open && !q.calm && q.desired==0
+    }
+}

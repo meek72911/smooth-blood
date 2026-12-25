@@ -170,6 +170,21 @@ def first_icon_center(width_px,height_px,dpi,count=1):
     return x*dpi//96,y*dpi//96
 
 
+def control_gap_center(width_px,height_px,dpi,count):
+    # Independently compute the gap between Windows and Motion hit targets.
+    lw=width_px*96//dpi;lh=height_px*96//dpi
+    pad=max(6,min(10,lw//96));bar=max(1,min(68,lh-2*pad))
+    if lw<480:status,pill,motion,close,slot,gap=66,72,46,38,50,6
+    elif lw<720:status,pill,motion,close,slot,gap=92,116,64,44,56,8
+    else:status,pill,motion,close,slot,gap=112,148,76,44,62,10
+    avail=max(lw-2*pad-4*gap-status-pill-motion-close,0)
+    icons=min(count,8,max(avail-12,0)//slot);assert icons>=1
+    apps=slot*icons+12;total=status+apps+pill+motion+close+4*gap
+    x=(lw-total)//2+status+apps+2*gap+pill+gap//2
+    y=max(0,lh-bar-pad)+bar//2
+    return x*dpi//96,y*dpi//96
+
+
 def measures(text, name):
     return [int(v)/1000 for v in re.findall(r'^SB_QA '+re.escape(name)+r' (\d+)$',text,re.M)]
 
@@ -312,7 +327,18 @@ def main(exe,out):
             h=wait_for(lambda:owned(u,app.pid,'SmoothBloodPreview'))
             wait_for(lambda:'SB_QA windows 4' in lines() and 'SB_QA draw_us ' in lines())
             _,_,w,height=rect(u,h);dpi=u.GetDpiForWindow(h)
-            report['multi_app_visual']={'synthetic_window_count':4,'dpi':dpi,'collapsed':snapshot('multi-collapsed.png')}
+            # The unified material region includes a visible but inactive divider.
+            # Exercise the actual native click path and ensure it neither opens
+            # Windows list, closes the overlay nor activates a thumbnail.
+            assert owner(u,h)==app.pid
+            gx,gy=control_gap_center(w,height,dpi,4);xy=(gy<<16)|gx
+            before=lines();assert u.PostMessageW(h,0x201,1,xy)
+            wait_for(lambda:'SB_QA dispatch_kind 6' in lines()[len(before):])
+            before=lines();assert u.PostMessageW(h,0x202,0,xy)
+            wait_for(lambda:'SB_QA dispatch_kind 3' in lines()[len(before):])
+            time.sleep(.4)
+            assert app.poll() is None and rect(u,h)[3]==height and 'SB_QA thumbnail_open 1' not in lines()
+            report['multi_app_visual']={'synthetic_window_count':4,'dpi':dpi,'control_divider_click_noop':True,'collapsed':snapshot('multi-collapsed.png')}
             hover_at(*first_icon_center(w,height,dpi,4))
             wait_for(lambda:'SB_QA thumbnail_open 1' in lines() and 'SB_QA thumbnail_move 1' in lines(),10)
             wait_for(lambda:rect(u,h)[3]>height*2,10);time.sleep(.4)

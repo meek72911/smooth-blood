@@ -359,7 +359,7 @@ void sb_surface(int x,int y,int w,int h,int radius,uint32_t top,uint32_t bottom,
     if(pen&&pen!=HGDI_ERROR)SelectObject(frame,pen);
     if(brush&&brush!=HGDI_ERROR)SelectObject(frame,brush);
 }
-void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) {
+static void draw_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n,UINT align) {
     if (!frame||n==0||n>1024||w<1||h<1) return;
     WCHAR buf[1024];
     int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(LPCCH)utf8,(int)n,buf,1024);
@@ -370,9 +370,11 @@ void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint
     if(!old||old==HGDI_ERROR){if(transient)DeleteObject(font);return;}
     SetTextColor(frame,color); SetBkMode(frame,TRANSPARENT);
     RECT r=physical_rect(x,y,w,h);
-    DrawTextW(frame,buf,len,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    DrawTextW(frame,buf,len,&r,align|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     SelectObject(frame,old); if(transient)DeleteObject(font);
 }
+void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) { draw_text(x,y,w,h,px,weight,color,utf8,n,DT_LEFT); }
+void sb_text_center(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *utf8,size_t n) { draw_text(x,y,w,h,px,weight,color,utf8,n,DT_CENTER); }
 void sb_present(void) {
     HDC dc=GetDC(win);
     if (dc) {

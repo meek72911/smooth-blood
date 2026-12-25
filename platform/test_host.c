@@ -84,6 +84,9 @@ void sb_text(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint
     if(n==12&&!memcmp(s,"Focus denied",12))drew_failure=1;
     if(n==19&&!memcmp(s,"Preview unavailable",19))drew_unavailable=1;
 }
+void sb_text_center(int x,int y,int w,int h,int px,int weight,uint32_t color,const uint8_t *s,size_t n){
+    need(w>0&&h>0,"centered label has positive geometry");sb_text(x,y,w,h,px,weight,color,s,n);
+}
 void sb_present(void){paints++;}
 uint64_t sb_refresh(void){refreshes++;need(!thumb_active,"no reordering live thumbnail snapshot");return 4;}
 uint64_t sb_title(uint64_t i,uint8_t *s,size_t n){const char *names[]={"Editor","Browser","Terminal","Files"};need(i<4,"title within snapshot");size_t k=strlen(names[i]);need(n>=k,"title capacity");memcpy(s,names[i],k);return k;}
@@ -110,7 +113,10 @@ int sb_thumb_move(int x,int y,int w,int h){
 }
 void sb_thumb_end(void){if(thumb_active){thumb_ends++;thumb_active=0;}}
 int sb_shape(const int32_t *boxes,size_t n){
-    need(n>=25&&n<=40&&n%5==0,"valid island count");
+    need(n==15||n==20||n==25,"three dock islands plus optional list or preview/bridge");
+    const size_t d=10;
+    need(boxes[0]+boxes[2]<=boxes[5]&&boxes[5]+boxes[7]<=boxes[d],"disjoint capsule groups");
+    need(boxes[d]<=606&&boxes[d]+boxes[d+2]>728,"shared controls contain existing hit locations");
     for(size_t i=0;i<n;i+=5)need(boxes[i]>=0&&boxes[i+1]>=0&&boxes[i+2]>0&&boxes[i+3]>0&&boxes[i]+boxes[i+2]<=960&&boxes[i+1]+boxes[i+3]<=height,"shape bounds");
     regions++;return 1;
 }

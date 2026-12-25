@@ -13,6 +13,7 @@ extern service Native {
     fn round(x: i32, y: i32, w: i32, h: i32, radius: i32, fill: u32, line: u32) = "sb_round"
     fn surface(x: i32,y: i32,w: i32,h: i32,radius: i32,top: u32,bottom: u32,edge: u32) = "sb_surface"
     fn text(x: i32, y: i32, w: i32, h: i32, px: i32, weight: i32, color: u32, value: [u8]) = "sb_text"
+    fn text_center(x: i32,y: i32,w: i32,h: i32,px: i32,weight: i32,color: u32,value: [u8]) = "sb_text_center"
     fn present() = "sb_present"
     fn refresh() -> u64 = "sb_refresh"
     fn title(index: u64, mut buf: [u8]) -> u64 = "sb_title"
@@ -29,7 +30,7 @@ extern service Native {
 fn rgb(r: u32,g: u32,b: u32) -> u32 { r | (g << 8) | (b << 16) }
 
 fn tile(r: Rect, color: u32, edge: u32) needs { Native } {
-    if r.w > 0 && r.h > 0 { Native.surface(r.x,r.y,r.w,r.h,52,shade(color,rgb(255,255,255),0.035),shade(color,rgb(0,0,0),0.16),edge) }
+    if r.w > 0 && r.h > 0 { Native.surface(r.x,r.y,r.w,r.h,std.num.min(64,r.w),shade(color,rgb(255,255,255),0.075),shade(color,rgb(0,0,0),0.18),edge) }
 }
 
 fn card(r: Rect,color: u32,edge: u32,radius: i32) needs { Native } {
@@ -63,19 +64,19 @@ fn draw(s: State, hover: HoverPreview, count: u64) -> Layout needs { Native } {
         return layout(1,1,0)
     }
     let l = layout(size[0],size[1],count)
-    let dark = rgb(30,35,43)
-    let panel = rgb(21,26,33)
-    let edge = rgb(52,63,75)
-    let white = rgb(238,243,249)
-    let muted = rgb(166,181,197)
-    let accent = rgb(147,197,255)
-    let highlighted = rgb(43,59,77)
+    let dark = rgb(29,35,47)
+    let panel = rgb(23,29,41)
+    let edge = rgb(70,81,99)
+    let white = rgb(245,247,252)
+    let muted = rgb(192,204,221)
+    let accent = rgb(165,210,255)
+    let highlighted = rgb(48,67,88)
+    let divider = rgb(67,78,95)
     let boxes: Vec<i32> = []
-    shape_box(mut boxes,l.status,52)
-    shape_box(mut boxes,l.apps,52)
-    shape_box(mut boxes,l.pill,52)
-    shape_box(mut boxes,l.motion,52)
-    shape_box(mut boxes,l.close,52)
+    let controls = if l.pill.w > 0 { rect(l.pill.x,l.pill.y,l.close.x+l.close.w-l.pill.x,l.pill.h) } else { l.close }
+    shape_box(mut boxes,l.status,std.num.min(64,l.status.w))
+    shape_box(mut boxes,l.apps,std.num.min(64,l.apps.w))
+    shape_box(mut boxes,controls,std.num.min(64,controls.w))
     let preview = visible_preview(s,hover)
     if s.open && l.panel.h >= 50 {
         Native.thumb_end()
@@ -107,16 +108,17 @@ fn draw(s: State, hover: HoverPreview, count: u64) -> Layout needs { Native } {
             shape_box(mut boxes,bridge,6)
             card(bridge,panel,panel,6)
             card(p,panel,edge,30)
-            label(rect(p.x+6,p.y+5,p.w-12,17),"LIVE WINDOW",10,650,accent)
+            label(rect(p.x+9,p.y+3,p.w-18,20),"LIVE WINDOW",10,650,accent)
             let title = Vec.with_capacity<u8>(1024)
             for i in 0..1024 { title.push(0) }
             let n = Native.title(preview-1,mut title)
             if n > 0 && n <= title.len() {
-                label_raw(rect(p.x+6,p.y+23,p.w-12,29),title.view_of()[0..n],15,600,white)
+                label_raw(rect(p.x+9,p.y+22,p.w-18,31),title.view_of()[0..n],17,600,white)
             }
             let thumb = [0i32,0]
             if p.h >= 118 && Native.thumb_open(preview-1,mut thumb) != 0 {
                 let tr = thumbnail_rect(p,thumb[0],thumb[1])
+                if tr.w > 0 { card(rect(tr.x-3,tr.y-3,tr.w+6,tr.h+6),rgb(12,17,26),edge,12) }
                 if tr.w <= 0 || Native.thumb_move(tr.x,tr.y,tr.w,tr.h) == 0 {
                     Native.thumb_end()
                     label(rect(p.x+8,p.y+56,p.w-16,35),"Preview unavailable",14,500,muted)
@@ -132,13 +134,13 @@ fn draw(s: State, hover: HoverPreview, count: u64) -> Layout needs { Native } {
     for i in 0..l.icons {
         let slot = app_slot(l,i)
         let amount = hover.springs[i.to_u64()].value
-        let plate = rect(slot.x+2,slot.y+3,slot.w-4,slot.h-6)
-        if amount > 0.01 { card(plate,shade(dark,highlighted,amount),shade(dark,accent,amount*0.22),20) }
+        let plate = rect(slot.x+4,slot.y+4,slot.w-8,slot.h-8)
+        if amount > 0.01 { card(plate,shade(dark,highlighted,amount),shade(edge,accent,amount*0.35),20) }
         let icon = icon_rect(slot,amount)
         if Native.icon(i.to_u64(),icon.x,icon.y,icon.w,icon.h) == 0 {
             label(slot,"APP",12,600,white)
         }
-        if slot.h > 12 { card(rect(slot.x+slot.w/2-3,slot.y+slot.h-6,6,3),shade(muted,accent,amount),shade(muted,accent,amount),3) }
+        if slot.h > 12 { card(rect(slot.x+slot.w/2-3,slot.y+slot.h-8,6,3),shade(muted,accent,amount),shade(muted,accent,amount),3) }
     }
     tile(l.status,dark,edge)
     let time = [0u8,0,0,0,0]
@@ -150,17 +152,25 @@ fn draw(s: State, hover: HoverPreview, count: u64) -> Layout needs { Native } {
     let info = if power >= 0 { "${power}% battery" } else { "Desktop" }
     label(rect(l.status.x,l.status.y+38,l.status.w,19),info,11,500,muted)
 
-    tile(l.pill,shade(dark,highlighted,s.glow.value*0.72),shade(edge,accent,s.glow.value*0.35))
+    tile(controls,dark,edge)
+    if l.pill.w > 8 && s.glow.value > 0.01 {
+        card(rect(l.pill.x+5,l.pill.y+5,l.pill.w-10,l.pill.h-10),shade(dark,highlighted,s.glow.value),shade(edge,accent,s.glow.value*0.35),24)
+    }
+    if l.motion.w > 0 && l.motion.h > 34 { card(rect(l.motion.x-4,l.motion.y+17,1,l.motion.h-34),divider,divider,1) }
+    if l.pill.w > 0 && l.close.h > 34 { card(rect(l.close.x-4,l.close.y+17,1,l.close.h-34),divider,divider,1) }
     let title = if s.open { "Close list" } else { "Windows" }
     label(rect(l.pill.x,l.pill.y+8,l.pill.w,28),title,if l.pill.w<100 { 13 } else { 15 },650,white)
     let subtitle = if s.switch_failed { "Focus denied" } else { "${count} open" }
     label(rect(l.pill.x,l.pill.y+38,l.pill.w,19),subtitle,11,500,muted)
 
-    tile(l.motion,if s.over == .Motion { highlighted } else { dark },edge)
+    if l.motion.w > 8 && s.over == .Motion { card(rect(l.motion.x+3,l.motion.y+5,l.motion.w-6,l.motion.h-10),highlighted,edge,22) }
     label(rect(l.motion.x,l.motion.y+8,l.motion.w,28),if reduced(s) { "Calm" } else { "Spring" },if l.motion.w<60 { 12 } else { 14 },600,white)
-    label(rect(l.motion.x,l.motion.y+38,l.motion.w,19),"Motion",10,500,muted)
-    tile(l.close,if s.over == .Close { highlighted } else { dark },edge)
-    label(l.close,"Exit",12,600,white)
+    label(rect(l.motion.x,l.motion.y+38,l.motion.w,19),"Motion",11,500,muted)
+    if l.close.w > 8 && s.over == .Close { card(rect(l.close.x+3,l.close.y+5,l.close.w-6,l.close.h-10),rgb(68,42,50),rgb(130,81,91),22) }
+    if l.pill.w > 0 {
+        Native.text_center(l.close.x,l.close.y+8,l.close.w,28,19,500,white,std.bytes.of_str("×"))
+        Native.text_center(l.close.x,l.close.y+38,l.close.w,19,11,500,muted,std.bytes.of_str("Exit"))
+    } else { Native.text_center(l.close.x,l.close.y,l.close.w,l.close.h,14,600,white,std.bytes.of_str("Exit")) }
     let _ = Native.shape(boxes)
     Native.present()
     l
