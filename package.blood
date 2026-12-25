@@ -8,7 +8,7 @@ Package {
         symbols: ["sb_open","sb_close","sb_wait","sb_now","sb_reduced","sb_rate","sb_resize","sb_begin","sb_round","sb_surface","sb_text","sb_text_center","sb_present","sb_refresh","sb_title","sb_switch","sb_clock","sb_battery","sb_icon","sb_thumb_open","sb_thumb_move","sb_thumb_end","sb_shape"]
         linux: Link { c_sources: ["platform/test_host.c"] }
         windows: Link {
-            c_sources: ["platform/win32.c", "platform/dpi_math.c"]
+            c_sources: ["platform/win32.c", "platform/dpi_math.c", "platform/material_d2d.cpp"]
             libs: ["user32","gdi32","dwmapi","msimg32","d2d1"]
         }
     }

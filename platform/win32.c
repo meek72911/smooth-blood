@@ -7,8 +7,6 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
-#define D2D_USE_C_DEFINITIONS
-#include <d2d1.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -90,10 +88,11 @@ static struct MaterialTile {
     HDC dc; HBITMAP bitmap,previous;
     int w,h,radius;uint32_t top,bottom,edge,bg;uint64_t age;
 } material_tiles[MATERIAL_SLOTS];
-static ID2D1Factory *material_factory;
 static uint64_t material_age;
 static int material_disabled;
-static void release_com(void *p) { if(p) { IUnknown *u=(IUnknown*)p;u->lpVtbl->Release(u); } }
+// SDK exposes the Direct2D COM interfaces in C++, behind a tiny C ABI.
+int sb_d2d_paint(HDC dc,int w,int h,int radius,uint32_t top,uint32_t bottom,uint32_t edge,uint32_t bg);
+void sb_d2d_discard(void);
 static void release_material(struct MaterialTile *t) {
     if(t->dc){if(t->previous&&t->previous!=HGDI_ERROR)SelectObject(t->dc,t->previous);DeleteDC(t->dc);}
     if(t->bitmap)DeleteObject(t->bitmap);
@@ -101,43 +100,7 @@ static void release_material(struct MaterialTile *t) {
 }
 static void discard_materials(void) {
     for(unsigned i=0;i<MATERIAL_SLOTS;++i)release_material(&material_tiles[i]);
-    release_com(material_factory);material_factory=NULL;material_disabled=0;material_age=0;
-}
-static D2D1_COLOR_F material_color(uint32_t v) {
-    D2D1_COLOR_F c={(float)(v&255)/255.0f,(float)((v>>8)&255)/255.0f,(float)((v>>16)&255)/255.0f,1.0f};return c;
-}
-static int paint_material(struct MaterialTile *tile) {
-    // Native DCRenderTarget uses an owned compatible bitmap, never screen capture.
-    // A temporary render target is released before the bitmap can be evicted.
-    static const IID iid_factory={0x06152247,0x6f50,0x465a,{0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07}};
-    if(!material_factory&&FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,&iid_factory,NULL,(void**)&material_factory)))return 0;
-    if(!material_factory)return 0;
-    ID2D1DCRenderTarget *target=NULL;ID2D1GradientStopCollection *stops=NULL;
-    ID2D1LinearGradientBrush *gradient=NULL;ID2D1SolidColorBrush *outline=NULL;
-    D2D1_RENDER_TARGET_PROPERTIES props={D2D1_RENDER_TARGET_TYPE_SOFTWARE,{DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE},96.0f,96.0f,D2D1_RENDER_TARGET_USAGE_NONE,D2D1_FEATURE_LEVEL_DEFAULT};
-    HRESULT hr=material_factory->lpVtbl->CreateDCRenderTarget(material_factory,&props,&target);
-    if(FAILED(hr)||!target)goto done;
-    ID2D1RenderTarget *rt=(ID2D1RenderTarget*)target;
-    RECT bounds={0,0,tile->w,tile->h};
-    hr=target->lpVtbl->BindDC(target,tile->dc,&bounds);if(FAILED(hr))goto done;
-    D2D1_GRADIENT_STOP gs[2]={{0.0f,material_color(tile->top)},{1.0f,material_color(tile->bottom)}};
-    hr=rt->lpVtbl->CreateGradientStopCollection(rt,gs,2,D2D1_GAMMA_2_2,D2D1_EXTEND_MODE_CLAMP,&stops);if(FAILED(hr)||!stops)goto done;
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES gp={{0.0f,0.0f},{0.0f,(float)tile->h}};
-    hr=rt->lpVtbl->CreateLinearGradientBrush(rt,&gp,NULL,stops,&gradient);if(FAILED(hr)||!gradient)goto done;
-    D2D1_COLOR_F border=material_color(tile->edge),bg=material_color(tile->bg);
-    hr=rt->lpVtbl->CreateSolidColorBrush(rt,&border,NULL,&outline);if(FAILED(hr)||!outline)goto done;
-    float rad=(float)tile->radius*0.5f,max=(float)(tile->w<tile->h?tile->w:tile->h)*0.5f;
-    if(rad>max)rad=max;
-    D2D1_ROUNDED_RECT rr={{0.5f,0.5f,(float)tile->w-0.5f,(float)tile->h-0.5f},rad,rad};
-    rt->lpVtbl->SetAntialiasMode(rt,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt->lpVtbl->BeginDraw(rt);rt->lpVtbl->Clear(rt,&bg);
-    rt->lpVtbl->FillRoundedRectangle(rt,&rr,(ID2D1Brush*)gradient);
-    rt->lpVtbl->DrawRoundedRectangle(rt,&rr,(ID2D1Brush*)outline,1.0f,NULL);
-    hr=rt->lpVtbl->EndDraw(rt,NULL,NULL);
- done:;
-    int ok=SUCCEEDED(hr)&&outline&&gradient&&stops&&target;
-    release_com(outline);release_com(gradient);release_com(stops);release_com(target);
-    return ok;
+    sb_d2d_discard();material_disabled=0;material_age=0;
 }
 static int cached_material(RECT r,int radius,uint32_t top,uint32_t bottom,uint32_t edge) {
     int w=r.right-r.left,h=r.bottom-r.top;
@@ -155,7 +118,7 @@ static int cached_material(RECT r,int radius,uint32_t top,uint32_t bottom,uint32
     struct MaterialTile fresh={0};fresh.w=w;fresh.h=h;fresh.radius=radius;fresh.top=top;fresh.bottom=bottom;fresh.edge=edge;fresh.bg=background_color;
     fresh.dc=CreateCompatibleDC(frame);fresh.bitmap=CreateCompatibleBitmap(frame,w,h);
     if(fresh.dc&&fresh.bitmap)fresh.previous=(HBITMAP)SelectObject(fresh.dc,fresh.bitmap);
-    if(!fresh.dc||!fresh.bitmap||!fresh.previous||fresh.previous==HGDI_ERROR||!paint_material(&fresh)) {
+    if(!fresh.dc||!fresh.bitmap||!fresh.previous||fresh.previous==HGDI_ERROR||!sb_d2d_paint(fresh.dc,w,h,radius,top,bottom,edge,background_color)) {
         release_material(&fresh);material_disabled=1;qa_note("material_d2d_unavailable",1);return 0;
     }
     fresh.age=++material_age;release_material(&material_tiles[replace]);material_tiles[replace]=fresh;
